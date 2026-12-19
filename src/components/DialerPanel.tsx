@@ -124,6 +124,7 @@ const STT_LANGUAGE_STORAGE_KEY = 'relaytone_stt_language';
 const STT_KEYTERMS_TEXT_STORAGE_KEY = 'relaytone_stt_keyterms_text';
 const STT_INCLUDE_CONTACTS_STORAGE_KEY = 'relaytone_stt_include_contacts';
 const HIGH_CLARITY_CAPTURE_STORAGE_KEY = 'relaytone_high_clarity_capture';
+const S2S_NOISE_ISOLATION_STORAGE_KEY = 'relaytone_s2s_noise_isolation';
 
 type AudioRouteMode = 'normal' | 'headset' | 'loudspeaker';
 type VadEngineMode = 'initializing' | 'silero-wasm' | 'dsp-fallback';
@@ -338,6 +339,13 @@ export function DialerPanel({
       return false;
     }
   });
+  const [s2sNoiseIsolation, setS2sNoiseIsolation] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(S2S_NOISE_ISOLATION_STORAGE_KEY) !== 'false';
+    } catch {
+      return true;
+    }
+  });
   const [showVocabDrawer, setShowVocabDrawer] = useState(false);
   const [sttConfigStatus, setSttConfigStatus] = useState('');
   const [vadEngine, setVadEngine] = useState<VadEngineMode>('initializing');
@@ -421,6 +429,8 @@ export function DialerPanel({
   includeContactKeytermsRef.current = includeContactKeyterms;
   const highClarityCaptureRef = useRef(highClarityCapture);
   highClarityCaptureRef.current = highClarityCapture;
+  const s2sNoiseIsolationRef = useRef(s2sNoiseIsolation);
+  s2sNoiseIsolationRef.current = s2sNoiseIsolation;
   const deepgramConfiguredRef = useRef(Boolean(providerStatus?.deepgramConfigured));
   deepgramConfiguredRef.current = Boolean(providerStatus?.deepgramConfigured);
   const lastMicLevelAtRef = useRef<number>(0);
@@ -655,6 +665,8 @@ export function DialerPanel({
     sileroVad: SileroVadInstance | null;
     sileroReady: boolean;
     sileroProb: number;
+    wasSpeakerDucked: boolean;
+    s2sCooldownUntil: number;
     lastProbUiAt: number;
     lastProbUiVal: number;
   } | null>(null);
@@ -694,6 +706,25 @@ export function DialerPanel({
         JSON.stringify({
           type: 'switch_engine',
           engine: nextEngine,
+        }),
+      );
+    }
+  };
+
+  const handleToggleS2sNoiseIsolation = () => {
+    const next = !s2sNoiseIsolationRef.current;
+    setS2sNoiseIsolation(next);
+    s2sNoiseIsolationRef.current = next;
+    try {
+      window.localStorage.setItem(S2S_NOISE_ISOLATION_STORAGE_KEY, next ? 'true' : 'false');
+    } catch {
+      // ignore
+    }
+    if (liveWsRef.current && liveWsRef.current.readyState === WebSocket.OPEN) {
+      liveWsRef.current.send(
+        JSON.stringify({
+          type: 'config',
+          s2sNoiseIsolation: next,
         }),
       );
     }
@@ -1418,7 +1449,7 @@ export function DialerPanel({
             previewSourcesRef.current.size === 0 &&
             (!playbackCtxRef.current || nextPreviewTimeRef.current <= playbackCtxRef.current.currentTime + 0.05)
           ) {
-            const tailUntil = Date.now() + 480;
+            const tailUntil = Date.now() + 900;
             previewDuckUntilRef.current = tailUntil;
             speakerDuckUntilRef.current = tailUntil;
           }
@@ -1466,7 +1497,7 @@ export function DialerPanel({
       const remainingMs = Math.max(0, (timeRef.current - now) * 1000);
 
       if (isSelfPreview) {
-        const duckUntil = Date.now() + Math.min(remainingMs + 550, 25000);
+        const duckUntil = Date.now() + Math.min(remainingMs + 900, 25000);
         previewDuckUntilRef.current = Math.max(previewDuckUntilRef.current, duckUntil);
         speakerDuckUntilRef.current = Math.max(speakerDuckUntilRef.current, duckUntil);
       } else if (!speakerMutedRef.current && speakerVolumeRef.current > 0.02) {
@@ -1938,6 +1969,7 @@ export function DialerPanel({
               monitorSelf: callMode === 'local-preview' || monitorSelfPstnRef.current,
               echoGuardEnabled:
                 callMode === 'pstn' && !headsetModeRef.current && echoGuardEnabledRef.current,
+              s2sNoiseIsolation: s2sNoiseIsolationRef.current,
               sttLanguage: sttLanguageRef.current,
               keyterms: collectSttKeyterms(),
             }),
@@ -1973,6 +2005,7 @@ export function DialerPanel({
               deepgramTier?: 'flux' | 'nova-3' | 'nova-2';
               binaryPcmSupported?: boolean;
               model?: string;
+              usedFallbackModel?: boolean;
               mulawBase64?: string;
               estimatedCostCents?: number;
               twilioStreamConnected?: boolean;
@@ -2059,12 +2092,12 @@ export function DialerPanel({
                 !headsetModeRef.current &&
                 (activeCallRef.current?.mode === 'local-preview' || monitorSelfPstnRef.current)
               ) {
-                const preDuck = Date.now() + 1400;
+                const preDuck = Date.now() + 8000;
                 previewDuckUntilRef.current = Math.max(previewDuckUntilRef.current, preDuck);
                 speakerDuckUntilRef.current = Math.max(speakerDuckUntilRef.current, preDuck);
               }
               if (activeCallRef.current?.mode === 'pstn') {
-                triggerEchoGuardWindow(450);
+                triggerEchoGuardWindow(1200);
               } else {
                 syncAudioGains();
               }
@@ -2086,18 +2119,22 @@ export function DialerPanel({
               setSpeaking(false);
               setLiveCaption('');
               if (
-                !msg.aborted &&
                 !headsetModeRef.current &&
                 (activeCallRef.current?.mode === 'local-preview' || monitorSelfPstnRef.current)
               ) {
-                const remainingPreviewMs =
-                  playbackCtxRef.current && nextPreviewTimeRef.current > playbackCtxRef.current.currentTime
-                    ? (nextPreviewTimeRef.current - playbackCtxRef.current.currentTime) * 1000
-                    : 0;
-                const tailMs = Math.max(550, Math.min(remainingPreviewMs + 500, 25000));
-                const duckUntil = Date.now() + tailMs;
-                previewDuckUntilRef.current = Math.max(previewDuckUntilRef.current, duckUntil);
-                speakerDuckUntilRef.current = Math.max(speakerDuckUntilRef.current, duckUntil);
+                if (msg.aborted && previewSourcesRef.current.size === 0) {
+                  previewDuckUntilRef.current = 0;
+                  speakerDuckUntilRef.current = 0;
+                } else if (!msg.aborted) {
+                  const remainingPreviewMs =
+                    playbackCtxRef.current && nextPreviewTimeRef.current > playbackCtxRef.current.currentTime
+                      ? (nextPreviewTimeRef.current - playbackCtxRef.current.currentTime) * 1000
+                      : 0;
+                  const tailMs = Math.max(900, Math.min(remainingPreviewMs + 900, 25000));
+                  const duckUntil = Date.now() + tailMs;
+                  previewDuckUntilRef.current = duckUntil;
+                  speakerDuckUntilRef.current = duckUntil;
+                }
               }
               if (!msg.aborted && activeCallRef.current?.mode === 'pstn') {
                 const guardMs =
@@ -2107,6 +2144,17 @@ export function DialerPanel({
                 triggerEchoGuardWindow(guardMs);
               } else {
                 syncAudioGains();
+              }
+              if (!msg.aborted && msg.provider === 'elevenlabs-s2s') {
+                if (msg.usedFallbackModel) {
+                  setEngineNotice(
+                    'Voice Changer v2 was unavailable; using legacy English STS v2 fallback.',
+                  );
+                } else {
+                  setEngineNotice((prev) =>
+                    prev.startsWith('Voice Changer v2 was unavailable') ? '' : prev,
+                  );
+                }
               }
               if (!msg.aborted && msg.text) {
                 setLastSpokenText(msg.text);
@@ -2165,6 +2213,10 @@ export function DialerPanel({
               }
               speakingRef.current = false;
               setSpeaking(false);
+              if (previewSourcesRef.current.size === 0) {
+                previewDuckUntilRef.current = 0;
+                speakerDuckUntilRef.current = 0;
+              }
               clearEchoGuardWindow();
               setSendingDtmf(false);
               setErrorMsg(msg.message);
@@ -2444,6 +2496,8 @@ export function DialerPanel({
             voiceId: workspaceRef.current?.voiceId,
             stylePrompt: workspaceRef.current?.voiceStylePrompt,
             baseVoiceName: workspaceRef.current?.baseVoiceName,
+            engine: liveEngineRef.current,
+            removeBackgroundNoise: s2sNoiseIsolationRef.current,
           }),
         },
       );
@@ -2451,6 +2505,9 @@ export function DialerPanel({
         transcript?: string;
         audioBase64?: string;
         mimeType?: string;
+        provider?: string;
+        model?: string;
+        usedFallbackModel?: boolean;
         estimatedCostCents?: number;
         error?: string;
       }>(resp);
@@ -2460,7 +2517,23 @@ export function DialerPanel({
         }
         throw new Error(data.error || 'Could not convert speech.');
       }
+      if (data.provider === 'elevenlabs-s2s') {
+        if (data.usedFallbackModel) {
+          setEngineNotice(
+            'Voice Changer v2 was unavailable; using legacy English STS v2 fallback.',
+          );
+        } else {
+          setEngineNotice((prev) =>
+            prev.startsWith('Voice Changer v2 was unavailable') ? '' : prev,
+          );
+        }
+      }
       if (data.audioBase64 && data.mimeType && call.mode === 'local-preview') {
+        if (!headsetModeRef.current) {
+          const preDuck = Date.now() + 2500;
+          previewDuckUntilRef.current = Math.max(previewDuckUntilRef.current, preDuck);
+          speakerDuckUntilRef.current = Math.max(speakerDuckUntilRef.current, preDuck);
+        }
         playBase64Audio(data.audioBase64, data.mimeType);
       }
       if (data.transcript) setLastSpokenText(data.transcript);
@@ -2502,12 +2575,19 @@ export function DialerPanel({
       return;
     }
 
+    const wasPtt = Boolean(session.wasPttHeld);
     if (session.utteranceChunks.length === 0) return;
     const chunksToSend = session.utteranceChunks;
     session.utteranceChunks = [];
+    session.preRoll = [];
     session.speechDetected = false;
+    session.consecutiveVoiceFrames = 0;
+    session.sileroProb = 0;
+    session.lastVoiceAt = 0;
     session.silenceSince = 0;
     session.segmentStartedAt = Date.now();
+    session.s2sCooldownUntil = Date.now() + 350;
+    session.sileroVad?.reset();
     micSpeechDetectedRef.current = false;
     setMicSpeechDetected(false);
 
@@ -2521,14 +2601,26 @@ export function DialerPanel({
     if (liveWsRef.current && liveWsRef.current.readyState === WebSocket.OPEN) {
       speakingRef.current = true;
       setSpeaking(true);
+      if (
+        !headsetModeRef.current &&
+        (activeCallRef.current?.mode === 'local-preview' || monitorSelfPstnRef.current)
+      ) {
+        const preDuck = Date.now() + 6500;
+        previewDuckUntilRef.current = Math.max(previewDuckUntilRef.current, preDuck);
+        speakerDuckUntilRef.current = Math.max(speakerDuckUntilRef.current, preDuck);
+      }
       if (activeCallRef.current?.mode === 'pstn') {
-        triggerEchoGuardWindow(450);
+        triggerEchoGuardWindow(1200);
       } else {
         syncAudioGains();
       }
+      const utteranceId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       liveWsRef.current.send(
         JSON.stringify({
           type: 's2s_utterance',
+          utteranceId,
+          isManual: isManual || wasPtt,
+          removeBackgroundNoise: s2sNoiseIsolationRef.current,
           wavBase64: uint8ToBase64(wavBytes),
         }),
       );
@@ -2663,6 +2755,8 @@ export function DialerPanel({
         sileroVad: null,
         sileroReady: false,
         sileroProb: 0,
+        wasSpeakerDucked: false,
+        s2sCooldownUntil: 0,
         lastProbUiAt: 0,
         lastProbUiVal: 0,
       };
@@ -2722,28 +2816,6 @@ export function DialerPanel({
           return;
         }
 
-        // Feed Silero neural VAD asynchronously off 32ms frame without stalling outbound audio
-        if (session.sileroVad && session.sileroReady) {
-          void session.sileroVad
-            .processPcm16Bytes(pcm16Bytes)
-            .then((prob) => {
-              if (!session.active) return;
-              session.sileroProb = prob;
-              const uiNow = Date.now();
-              if (
-                uiNow - session.lastProbUiAt >= 120 &&
-                Math.abs(prob - session.lastProbUiVal) >= 0.05
-              ) {
-                session.lastProbUiAt = uiNow;
-                session.lastProbUiVal = prob;
-                setVadSpeechProb(prob);
-              }
-            })
-            .catch(() => {
-              // ignore transient WASM inference errors
-            });
-        }
-
         const now = Date.now();
         const isPttMode = micControlModeRef.current === 'ptt';
         const isPttActive = isPttMode && pttHeldRef.current;
@@ -2768,8 +2840,10 @@ export function DialerPanel({
               (now < previewDuckUntilRef.current || audioElPlaying)));
 
         if (speakerDuckActive) {
+          session.wasSpeakerDucked = true;
           updateMicLevelMeter(0);
           session.consecutiveVoiceFrames = 0;
+          session.sileroProb = 0;
           if (session.speechDetected) {
             session.speechDetected = false;
             session.preRoll = [];
@@ -2789,6 +2863,17 @@ export function DialerPanel({
             sendPcmFrameToLiveWs(liveWsRef.current, 'mic_pcm16', keepClockSilenceRef.current);
           }
           return;
+        }
+        if (session.wasSpeakerDucked) {
+          session.wasSpeakerDucked = false;
+          session.speechDetected = false;
+          session.consecutiveVoiceFrames = 0;
+          session.sileroProb = 0;
+          session.preRoll = [];
+          session.utteranceChunks = [];
+          session.silenceSince = 0;
+          session.lastVoiceAt = 0;
+          session.sileroVad?.reset();
         }
 
         const wsOpen = Boolean(liveWsRef.current && liveWsRef.current.readyState === WebSocket.OPEN);
@@ -2852,18 +2937,48 @@ export function DialerPanel({
                   );
                 }
               } else {
-                flushUtteranceChunks(false);
+                flushUtteranceChunks(true);
               }
             }
           }
           return;
         }
 
+        // Skip feeding Silero during Path B post-flush cooldown so room tail never re-triggers immediately
+        if (!isStreamingStt && !isRvcStream && !session.speechDetected && now < session.s2sCooldownUntil) {
+          updateMicLevelMeter(0);
+          return;
+        }
+
+        // Feed Silero neural VAD asynchronously off 32ms frame without stalling outbound audio
+        if (session.sileroVad && session.sileroReady) {
+          void session.sileroVad
+            .processPcm16Bytes(pcm16Bytes)
+            .then((prob) => {
+              if (!session.active || session.wasSpeakerDucked) return;
+              session.sileroProb = prob;
+              const uiNow = Date.now();
+              if (
+                uiNow - session.lastProbUiAt >= 120 &&
+                Math.abs(prob - session.lastProbUiVal) >= 0.05
+              ) {
+                session.lastProbUiAt = uiNow;
+                session.lastProbUiVal = prob;
+                setVadSpeechProb(prob);
+              }
+            })
+            .catch(() => {
+              // ignore transient WASM inference errors
+            });
+        }
+
         updateMicLevelMeter(rms);
 
         // Hybrid Silero neural VAD + acoustic guard (automatic fallback to speech-band DSP if WASM unavailable)
         const callerIsLoud =
-          !isHeadset && echoGuardEnabledRef.current && now < callerLoudUntilRef.current;
+          !isHeadset &&
+          echoGuardEnabledRef.current &&
+          (now < callerLoudUntilRef.current || (speakingRef.current && now < echoGuardUntilRef.current));
         const speakerBleedFloor = callerIsLoud
           ? Math.max(0.0045, Math.min(0.011, callerRmsRef.current * speakerVolumeRef.current * 0.19))
           : 0;
@@ -3030,8 +3145,8 @@ export function DialerPanel({
           }
         } else {
           session.preRoll.push(pcm16Bytes);
-          // Keep ~500ms pre-roll so opening consonants are never clipped
-          if (session.preRoll.length > 16) session.preRoll.shift();
+          // Keep ~380ms pre-roll on client (server trims cleanly to 220ms lead / 240ms trail before upload)
+          if (session.preRoll.length > 12) session.preRoll.shift();
         }
       };
 
@@ -3593,7 +3708,17 @@ export function DialerPanel({
 
   return (
     <div className="space-y-6">
-      <audio ref={audioRef} className="hidden" />
+      <audio
+        ref={audioRef}
+        className="hidden"
+        onEnded={() => {
+          if (!headsetModeRef.current && activeCallRef.current?.mode === 'local-preview') {
+            const tailUntil = Date.now() + 900;
+            previewDuckUntilRef.current = tailUntil;
+            speakerDuckUntilRef.current = tailUntil;
+          }
+        }}
+      />
       <audio ref={sinkAudioRef} autoPlay playsInline className="hidden" />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -3730,7 +3855,7 @@ export function DialerPanel({
                     <span>Direct S2S</span>
                   </div>
                   <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
-                    Raw emotion · Ultra-low latency
+                    Raw emotion · Turn-based voice
                   </p>
                 </button>
 
@@ -3752,6 +3877,31 @@ export function DialerPanel({
                   </p>
                 </button>
               </div>
+              {liveEngine === 'speech-to-speech' && elevenS2sConfigured && (
+                <div className="flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg bg-slate-50/90 border border-slate-200/80 text-[11px] text-slate-700">
+                  <div className="min-w-0">
+                    <span className="font-medium text-slate-900">Noise isolation</span>
+                    <span className="text-slate-500 ml-1.5">
+                      Turn off only on pristine studio mics
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={s2sNoiseIsolation}
+                    onClick={handleToggleS2sNoiseIsolation}
+                    className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+                      s2sNoiseIsolation ? 'bg-teal-700' : 'bg-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                        s2sNoiseIsolation ? 'translate-x-4.5' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+              )}
               {liveEngine === 'speech-to-speech' && !elevenS2sConfigured && (
                 <div className="flex items-start gap-2 p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600 leading-snug">
                   <Info className="w-3.5 h-3.5 mt-0.5 shrink-0 text-slate-500" />
