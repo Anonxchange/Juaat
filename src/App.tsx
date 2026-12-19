@@ -171,6 +171,7 @@ export default function App() {
   const workspaceRef = useRef<WorkspaceConfig | null>(null);
   const ownedNumbersRef = useRef<OwnedPhoneNumber[]>([]);
   const incomingCallRef = useRef<IncomingCallEvent | null>(null);
+  const answeringCallIdRef = useRef<string | null>(null);
   const inboundRingStopRef = useRef<(() => void) | null>(null);
   const inboundRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncedInitialTelephonyRef = useRef(false);
@@ -869,8 +870,17 @@ export default function App() {
                     incomingCallRef.current.providerCallId === payload.providerCallId &&
                     (payload.status === 'active' || payload.status === 'completed' || payload.status === 'failed')
                   ) {
+                    const isAnsweringThisCall =
+                      answeringCallIdRef.current === payload.providerCallId;
                     stopInboundRing();
+                    if (payload.status === 'active' && isAnsweringThisCall) {
+                      // Let attemptAnswerIncoming finish handing off to the Dialer talk screen
+                      continue;
+                    }
                     if (payload.status !== 'active') {
+                      answeringCallIdRef.current = null;
+                      clearInboundRetry();
+                      setAnsweringIncoming(false);
                       playHangupTone();
                     }
                     setIncomingCall(null);
@@ -1116,13 +1126,17 @@ export default function App() {
   };
 
   const attemptAnswerIncoming = async (targetCall: IncomingCallEvent, retryAttempt = 0) => {
-    if (!user || !activeWorkspaceId || incomingCallRef.current?.providerCallId !== targetCall.providerCallId) return;
+    if (!user || !activeWorkspaceId) return;
     if (retryAttempt === 0) {
+      if (incomingCallRef.current?.providerCallId !== targetCall.providerCallId) return;
+      answeringCallIdRef.current = targetCall.providerCallId;
       unlockAudio();
       stopInboundRing();
       clearInboundRetry();
       setIncomingError('');
       setAnsweringIncoming(true);
+    } else if (answeringCallIdRef.current !== targetCall.providerCallId) {
+      return;
     }
     try {
       const token = await getToken();
@@ -1130,7 +1144,7 @@ export default function App() {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (incomingCallRef.current?.providerCallId !== targetCall.providerCallId) return;
+      if (answeringCallIdRef.current !== targetCall.providerCallId) return;
       if (!resp.ok) {
         const errData = await readJsonResponse<{ error?: string }>(resp).catch(
           () => ({}) as { error?: string },
@@ -1148,10 +1162,12 @@ export default function App() {
             }, 2000);
             return;
           }
+          answeringCallIdRef.current = null;
           setAnsweringIncoming(false);
           return;
         }
         clearInboundRetry();
+        answeringCallIdRef.current = null;
         setAnsweringIncoming(false);
         if (resp.status === 402) {
           setIncomingError(
@@ -1174,7 +1190,9 @@ export default function App() {
       const answerData = await readJsonResponse<{ logId?: string }>(resp).catch(
         () => ({}) as { logId?: string },
       );
+      if (answeringCallIdRef.current !== targetCall.providerCallId) return;
       clearInboundRetry();
+      answeringCallIdRef.current = null;
       const logId = answerData.logId || crypto.randomUUID();
       const mode = targetCall.provider === 'local-preview' ? 'local-preview' : 'pstn';
       void fetchWorkspaceData();
@@ -1192,8 +1210,14 @@ export default function App() {
       setIncomingError('');
       setAnsweringIncoming(false);
       setActiveTab('dialer');
-    } catch {
+    } catch (err) {
       clearInboundRetry();
+      if (answeringCallIdRef.current === targetCall.providerCallId) {
+        answeringCallIdRef.current = null;
+        setIncomingError(
+          err instanceof Error ? err.message : 'Network error answering call. Please try again.',
+        );
+      }
       setAnsweringIncoming(false);
     }
   };
@@ -1206,6 +1230,7 @@ export default function App() {
   const handleDeclineIncoming = async () => {
     if (!incomingCall) return;
     const callToDecline = incomingCall;
+    answeringCallIdRef.current = null;
     clearInboundRetry();
     setAnsweringIncoming(false);
     stopInboundRing();

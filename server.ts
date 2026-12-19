@@ -8587,6 +8587,7 @@ async function startServer() {
       if (rec && rec.provider !== 'local-preview') {
         startCallBillingMeter(providerCallId);
       }
+      res.json({ ok: true, status: 'active', logId: inboundLogId });
       broadcastCallStatus(
         {
           providerCallId,
@@ -8596,7 +8597,6 @@ async function startServer() {
         req.workspace!.id,
         rec.ownerUserId,
       );
-      res.json({ ok: true, status: 'active', logId: inboundLogId });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to answer call.' });
     }
