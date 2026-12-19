@@ -267,7 +267,13 @@ export function verifyCarrierWebhookSignature(
   baseUrl: string,
 ): { ok: boolean; reason?: string } {
   const swExplicitSigningKey = (process.env.SIGNALWIRE_WEBHOOK_SIGNING_KEY || '').trim();
-  const swProjectId = (process.env.SIGNALWIRE_PROJECT_ID || '').trim();
+  const rawSwProjectId = (process.env.SIGNALWIRE_PROJECT_ID || '').trim();
+  const rawSwApiToken = (process.env.SIGNALWIRE_API_TOKEN || '').trim();
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const swProjectId =
+    rawSwProjectId && rawSwApiToken && !uuidRe.test(rawSwProjectId) && uuidRe.test(rawSwApiToken)
+      ? rawSwApiToken
+      : rawSwProjectId;
   const twilioAuthToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
   const sharedSecret = (process.env.WEBHOOK_SECRET || '').trim();
 
@@ -310,14 +316,18 @@ export function verifyCarrierWebhookSignature(
   const normalizedBase = baseUrl.replace(/\/+$/, '');
   const fullUrl = `${normalizedBase}${req.originalUrl}`;
   const pathOnlyUrl = `${normalizedBase}${req.path}`;
-  const urlCandidates = Array.from(
-    new Set([
-      fullUrl,
-      pathOnlyUrl,
-      fullUrl.replace(/^http:\/\//i, 'https://'),
-      pathOnlyUrl.replace(/^http:\/\//i, 'https://'),
-    ]),
-  );
+  const candidateList: string[] = [
+    fullUrl,
+    pathOnlyUrl,
+    fullUrl.replace(/^http:\/\//i, 'https://'),
+    pathOnlyUrl.replace(/^http:\/\//i, 'https://'),
+  ];
+  const reqHost = getEffectiveRequestHostname(req);
+  if (reqHost && (isStrictlyAllowlistedProdHostname(reqHost) || isAllowedDevPreviewHost(reqHost))) {
+    const hostBase = `https://${reqHost}`;
+    candidateList.push(`${hostBase}${req.originalUrl}`, `${hostBase}${req.path}`);
+  }
+  const urlCandidates = Array.from(new Set(candidateList));
 
   for (const candidateUrl of urlCandidates) {
     const compatData = buildCompatibilityPayloadUrlAndParams(candidateUrl, bodyObj);

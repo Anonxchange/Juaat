@@ -79,7 +79,11 @@ import {
 } from './utils/brandTheme';
 
 function normalizePhoneDigits(phone?: string): string {
-  return (phone || '').replace(/\D/g, '');
+  const digits = (phone || '').replace(/\D/g, '');
+  if (digits.length === 11 && digits.startsWith('1')) {
+    return digits.slice(1);
+  }
+  return digits;
 }
 
 export default function App() {
@@ -206,8 +210,8 @@ export default function App() {
 
   useEffect(() => {
     const handleUnlock = () => unlockAudio();
-    window.addEventListener('pointerdown', handleUnlock, { once: true });
-    window.addEventListener('keydown', handleUnlock, { once: true });
+    window.addEventListener('pointerdown', handleUnlock, { passive: true });
+    window.addEventListener('keydown', handleUnlock, { passive: true });
     return () => {
       window.removeEventListener('pointerdown', handleUnlock);
       window.removeEventListener('keydown', handleUnlock);

@@ -533,6 +533,8 @@ export async function resolveUserOwnedNumber(params: {
   };
 }
 
+let warnedMissingServiceRoleForWebhook = false;
+
 export async function findNumberOwnerByPhone(phone: string): Promise<{
   workspaceId?: string;
   ownerUserId?: string;
@@ -554,14 +556,25 @@ export async function findNumberOwnerByPhone(phone: string): Promise<{
   const candidates = Array.from(candidateSet).filter(Boolean);
 
   try {
-    const client = getSupabaseServiceClient() || getSupabaseAdmin();
-    const { data: numRows } = await client
+    const serviceClient = getSupabaseServiceClient();
+    if (!serviceClient && !warnedMissingServiceRoleForWebhook) {
+      warnedMissingServiceRoleForWebhook = true;
+      console.warn(
+        '[Webhook Ownership] SUPABASE_SERVICE_ROLE_KEY is not configured; anonymous RLS lookup cannot read phone_numbers or user_wallets on carrier webhooks.',
+      );
+    }
+    const client = serviceClient || getSupabaseAdmin();
+    const { data: numRows, error: numErr } = await client
       .from('phone_numbers')
       .select('workspace_id,owner_user_id,purchased_by')
       .eq('status', 'active')
       .eq('telephony_provider', 'signalwire')
       .in('phone_number', candidates)
       .limit(1);
+
+    if (numErr) {
+      console.warn(`[Webhook Ownership] phone_numbers lookup error: ${numErr.message}`);
+    }
 
     if (numRows?.[0]?.workspace_id) {
       const resolvedOwner = String(numRows[0].owner_user_id || numRows[0].purchased_by || '');
@@ -574,11 +587,15 @@ export async function findNumberOwnerByPhone(phone: string): Promise<{
     }
 
     // Fallback: match active user_wallets.active_phone_number in case a line is set on the wallet
-    const { data: walletRows } = await client
+    const { data: walletRows, error: walletErr } = await client
       .from('user_wallets')
       .select('workspace_id,user_id')
       .in('active_phone_number', candidates)
       .limit(1);
+
+    if (walletErr) {
+      console.warn(`[Webhook Ownership] user_wallets lookup error: ${walletErr.message}`);
+    }
 
     if (walletRows?.[0]?.workspace_id && walletRows?.[0]?.user_id) {
       return {
@@ -586,8 +603,10 @@ export async function findNumberOwnerByPhone(phone: string): Promise<{
         ownerUserId: String(walletRows[0].user_id),
       };
     }
-  } catch {
-    // non-fatal webhook lookup
+  } catch (err) {
+    console.warn(
+      `[Webhook Ownership] Lookup failed for ${trimmed}: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
   return {};
 }

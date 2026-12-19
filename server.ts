@@ -8271,22 +8271,42 @@ async function startServer() {
         const userId = req.user!.uid;
         const ownedNumberSet = new Set<string>();
         if (isSupabaseServerConfigured()) {
-          const { data: userNums } = await getSupabaseAdmin()
-            .from('phone_numbers')
-            .select('phone_number')
-            .eq('workspace_id', wsId)
-            .eq('owner_user_id', userId)
-            .eq('telephony_provider', 'signalwire')
-            .eq('status', 'active');
+          const dbClient = getSupabaseServiceClient() || getSupabaseAdmin();
+          const [{ data: userNums }, { data: walletRows }] = await Promise.all([
+            dbClient
+              .from('phone_numbers')
+              .select('phone_number')
+              .eq('workspace_id', wsId)
+              .or(`owner_user_id.eq.${userId},and(owner_user_id.is.null,purchased_by.eq.${userId})`)
+              .eq('telephony_provider', 'signalwire')
+              .eq('status', 'active'),
+            dbClient
+              .from('user_wallets')
+              .select('active_phone_number')
+              .eq('workspace_id', wsId)
+              .eq('user_id', userId)
+              .limit(1),
+          ]);
           for (const row of userNums || []) {
             if (row.phone_number) {
               ownedNumberSet.add(toE164Phone(String(row.phone_number)) || String(row.phone_number));
             }
           }
+          const walletPhone = walletRows?.[0]?.active_phone_number
+            ? String(walletRows[0].active_phone_number).trim()
+            : '';
+          if (walletPhone) {
+            ownedNumberSet.add(toE164Phone(walletPhone) || walletPhone);
+          }
         }
         const pending: IncomingCallEvent[] = [];
         for (const [id, rec] of liveCallStore.entries()) {
           if (rec.direction === 'inbound' && rec.status === 'ringing' && !rec.declined) {
+            const normTo = toE164Phone(rec.toPhone || '') || (rec.toPhone || '').trim();
+            if (!rec.workspaceId && !rec.ownerUserId && normTo && ownedNumberSet.has(normTo)) {
+              rec.workspaceId = wsId;
+              rec.ownerUserId = userId;
+            }
             if (rec.workspaceId !== wsId || rec.ownerUserId !== userId) continue;
             pending.push({
               id,
@@ -8312,6 +8332,12 @@ async function startServer() {
                 headers: { Authorization: authHeader },
               }).catch(() => null),
             ]);
+            if (ringRes && !ringRes.ok) {
+              console.warn(`[Pending Inbound] SignalWire ringing poll returned HTTP ${ringRes.status}`);
+            }
+            if (activeRes && !activeRes.ok) {
+              console.warn(`[Pending Inbound] SignalWire in-progress poll returned HTTP ${activeRes.status}`);
+            }
             const combinedCalls: Array<{
               sid?: string;
               from?: string;
@@ -8330,7 +8356,7 @@ async function startServer() {
               if (d.calls) {
                 for (const c of d.calls) {
                   const createdMs = c.date_created ? Date.parse(c.date_created) : 0;
-                  if (createdMs && nowMs - createdMs <= 35_000) {
+                  if (createdMs && nowMs - createdMs <= 45_000) {
                     combinedCalls.push(c);
                   }
                 }
@@ -8340,14 +8366,18 @@ async function startServer() {
             for (const c of combinedCalls) {
               if (!c.sid || seen.has(c.sid)) continue;
               seen.add(c.sid);
-              if (!c.direction?.includes('inbound')) continue;
+              if (!c.direction?.toLowerCase().includes('inbound')) continue;
               const normTo = toE164Phone(c.to || '') || (c.to || '').trim();
               if (!normTo || !ownedNumberSet.has(normTo)) continue;
               const existing = liveCallStore.get(c.sid);
               if (existing?.declined || existing?.status === 'active' || existing?.status === 'completed') {
                 continue;
               }
-              if (existing && (existing.ownerUserId !== userId || existing.workspaceId !== wsId)) {
+              if (existing && !existing.ownerUserId && !existing.workspaceId) {
+                existing.workspaceId = wsId;
+                existing.ownerUserId = userId;
+                existing.updatedAt = Date.now();
+              } else if (existing && (existing.ownerUserId !== userId || existing.workspaceId !== wsId)) {
                 continue;
               }
               if (!existing) {
@@ -8360,6 +8390,8 @@ async function startServer() {
                   workspaceId: wsId,
                   ownerUserId: userId,
                   pendingClipIds: [],
+                  initiatedAt: Date.now(),
+                  notFoundPollCount: 0,
                   updatedAt: Date.now(),
                 });
               }
@@ -11024,40 +11056,58 @@ async function startServer() {
       ...(req.query as Record<string, string>),
       ...(req.body as Record<string, string>),
     };
-    const CallSid = String(params.CallSid || params.call_id || '');
+    const CallSid = String(params.CallSid || params.call_sid || params.call_id || '');
     const From = toE164Phone(params.From || params.from || '') || params.From || params.from || '';
     const To = toE164Phone(params.To || params.to || '') || params.To || params.to || '';
     if (CallSid) {
       pruneLiveCalls();
-      const owner = await findNumberOwnerByPhone(To || '');
-      if (!owner.workspaceId) {
-        console.warn(`[SignalWire Call Webhook] Inbound call ${CallSid} to ${To} from ${From} did not match any owned phone number.`);
+      const existing = liveCallStore.get(CallSid);
+      const owner = await findNumberOwnerByPhone(To || existing?.toPhone || '');
+      const resolvedWorkspaceId = owner.workspaceId || existing?.workspaceId;
+      const resolvedOwnerUserId = owner.ownerUserId || existing?.ownerUserId;
+      if (!resolvedWorkspaceId || !resolvedOwnerUserId) {
+        console.warn(
+          `[SignalWire Call Webhook] Inbound call ${CallSid} to ${To} from ${From} did not match any owned phone number${getSupabaseServiceClient() ? '.' : ' (SUPABASE_SERVICE_ROLE_KEY is missing, so RLS may hide phone_numbers; client pending poll will claim it for the verified owner).'}`,
+        );
       }
-      liveCallStore.set(CallSid, {
-        status: 'ringing',
-        provider: 'signalwire',
-        direction: 'inbound',
-        fromPhone: From || 'Unknown caller',
-        toPhone: To || '',
-        workspaceId: owner.workspaceId,
-        ownerUserId: owner.ownerUserId,
-        pendingClipIds: [],
-        initiatedAt: Date.now(),
-        notFoundPollCount: 0,
-        updatedAt: Date.now(),
-      });
-      broadcastIncomingCall(
-        {
-          id: CallSid,
-          providerCallId: CallSid,
+      if (!existing) {
+        liveCallStore.set(CallSid, {
+          status: 'ringing',
+          provider: 'signalwire',
+          direction: 'inbound',
           fromPhone: From || 'Unknown caller',
           toPhone: To || '',
-          provider: 'signalwire',
-          receivedAt: new Date().toISOString(),
-        },
-        owner.workspaceId,
-        owner.ownerUserId,
-      );
+          workspaceId: resolvedWorkspaceId,
+          ownerUserId: resolvedOwnerUserId,
+          pendingClipIds: [],
+          initiatedAt: Date.now(),
+          notFoundPollCount: 0,
+          updatedAt: Date.now(),
+        });
+      } else {
+        existing.provider = 'signalwire';
+        existing.direction = 'inbound';
+        if (From && !existing.fromPhone) existing.fromPhone = From;
+        if (To && !existing.toPhone) existing.toPhone = To;
+        if (!existing.workspaceId && resolvedWorkspaceId) existing.workspaceId = resolvedWorkspaceId;
+        if (!existing.ownerUserId && resolvedOwnerUserId) existing.ownerUserId = resolvedOwnerUserId;
+        existing.updatedAt = Date.now();
+      }
+      const current = liveCallStore.get(CallSid);
+      if (current && current.status === 'ringing' && !current.declined) {
+        broadcastIncomingCall(
+          {
+            id: CallSid,
+            providerCallId: CallSid,
+            fromPhone: From || current.fromPhone || 'Unknown caller',
+            toPhone: To || current.toPhone || '',
+            provider: 'signalwire',
+            receivedAt: new Date().toISOString(),
+          },
+          resolvedWorkspaceId,
+          resolvedOwnerUserId,
+        );
+      }
       res
         .status(200)
         .type('text/xml')
