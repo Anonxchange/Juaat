@@ -2512,7 +2512,8 @@ export function DialerPanel({
     setMicSpeechDetected(false);
 
     const wavBytes = encodePcm16BytesAsWav(chunksToSend, 16000);
-    if (wavBytes.byteLength < 1000) {
+    // Require at least ~250ms of audio (44-byte WAV header + 8000 bytes @ 16kHz PCM16) so clicks/breaths never hallucinate
+    if (wavBytes.byteLength < 8044) {
       syncAudioGains();
       return;
     }
@@ -3015,19 +3016,22 @@ export function DialerPanel({
         }
         if (session.speechDetected) {
           session.utteranceChunks.push(pcm16Bytes);
+          const segAgeMs = now - session.segmentStartedAt;
           if (!isVoice) {
             if (!session.silenceSince) session.silenceSince = now;
-            if (now - session.silenceSince >= 780) {
+            // Allow natural mid-sentence pauses (~1.1s), or cut cleanly at a brief pause after 12s
+            if (now - session.silenceSince >= 1100 || (segAgeMs >= 12000 && now - session.silenceSince >= 220)) {
               flushUtteranceChunks(false);
               return;
             }
           }
-          if (now - session.segmentStartedAt >= 9000) {
+          if (segAgeMs >= 15000) {
             flushUtteranceChunks(false);
           }
         } else {
           session.preRoll.push(pcm16Bytes);
-          if (session.preRoll.length > 8) session.preRoll.shift();
+          // Keep ~500ms pre-roll so opening consonants are never clipped
+          if (session.preRoll.length > 16) session.preRoll.shift();
         }
       };
 

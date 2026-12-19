@@ -1155,9 +1155,15 @@ export default function App() {
           );
           return;
         }
-        playHangupTone();
-        setIncomingCall(null);
-        setIncomingError('');
+        if (resp.status === 410) {
+          playHangupTone();
+          setIncomingCall(null);
+          setIncomingError('');
+          return;
+        }
+        setIncomingError(
+          errData.error || `Could not answer incoming call (HTTP ${resp.status}). Please try again.`,
+        );
         return;
       }
 

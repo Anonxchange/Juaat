@@ -196,6 +196,7 @@ interface LiveCallRecord {
   pendingOpeningClipId?: string;
   pendingOpeningMetaToken?: string;
   twimlStarted?: boolean;
+  telnyxStreamRequestedAt?: number;
   retryTimer?: ReturnType<typeof setTimeout> | null;
   retryBaseUrl?: string;
   retryCount?: number;
@@ -2579,6 +2580,7 @@ interface BrowserLiveSession {
   lastMicAudioAt: number;
   outboundEchoGuardUntil: number;
   ttsInFlightCount: number;
+  s2sQueue?: Promise<void>;
   geminiSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null;
   connectingGeneration: number | null;
   sttGeneration: number;
@@ -4743,6 +4745,111 @@ async function streamTextToCallAndBrowser(params: {
   };
 }
 
+function analyzeAndNormalizeS2sWav(wavBuffer: Buffer): {
+  ok: boolean;
+  wavBuffer: Buffer;
+  durationMs: number;
+  rms: number;
+  reason?: string;
+} {
+  if (wavBuffer.length < 44 || wavBuffer.subarray(0, 4).toString('ascii') !== 'RIFF') {
+    return { ok: false, wavBuffer, durationMs: 0, rms: 0, reason: 'invalid-wav' };
+  }
+  const numChannels = Math.max(1, wavBuffer.readUInt16LE(22) || 1);
+  const sampleRate = wavBuffer.readUInt32LE(24) || 16000;
+  const bitsPerSample = wavBuffer.readUInt16LE(34) || 16;
+  if (bitsPerSample !== 16) {
+    return { ok: true, wavBuffer, durationMs: Math.round((wavBuffer.length - 44) / Math.max(1, (sampleRate * numChannels * bitsPerSample) / 8) * 1000), rms: 0.05 };
+  }
+
+  // Locate the real 'data' subchunk rather than assuming offset 44
+  let dataOffset = 12;
+  let dataSize = 0;
+  while (dataOffset + 8 <= wavBuffer.length) {
+    const chunkId = wavBuffer.subarray(dataOffset, dataOffset + 4).toString('ascii');
+    const chunkSize = wavBuffer.readUInt32LE(dataOffset + 4);
+    if (chunkId === 'data') {
+      dataOffset += 8;
+      dataSize = Math.min(chunkSize, wavBuffer.length - dataOffset);
+      break;
+    }
+    dataOffset += 8 + chunkSize + (chunkSize % 2);
+  }
+  if (dataSize < 2) {
+    return { ok: false, wavBuffer, durationMs: 0, rms: 0, reason: 'empty-audio' };
+  }
+
+  const sampleCount = Math.floor(dataSize / 2);
+  const bytesPerSec = sampleRate * numChannels * 2;
+  const durationMs = Math.round((dataSize / Math.max(1, bytesPerSec)) * 1000);
+  if (durationMs < 250) {
+    return { ok: false, wavBuffer, durationMs, rms: 0, reason: 'too-short' };
+  }
+
+  let sumSq = 0;
+  let peak = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const s = wavBuffer.readInt16LE(dataOffset + i * 2) / 32768;
+    sumSq += s * s;
+    const abs = s < 0 ? -s : s;
+    if (abs > peak) peak = abs;
+  }
+  const rms = Math.sqrt(sumSq / Math.max(1, sampleCount));
+  // Drop pure silence, room hum, mic bumps, or faint speaker bleed before calling ElevenLabs
+  if (rms < 0.0045 || peak < 0.02) {
+    return { ok: false, wavBuffer, durationMs, rms, reason: 'low-energy' };
+  }
+
+  // Smoothly peak-normalize quiet microphone speech toward -3 dBFS (0.70, capped at 4x gain)
+  const targetPeak = 0.7;
+  const gain = peak < 0.45 ? Math.min(4.0, targetPeak / Math.max(0.02, peak)) : 1.0;
+  if (gain <= 1.05) {
+    return { ok: true, wavBuffer, durationMs, rms };
+  }
+  const normalized = Buffer.from(wavBuffer);
+  for (let i = 0; i < sampleCount; i++) {
+    let val = (normalized.readInt16LE(dataOffset + i * 2) / 32768) * gain;
+    if (val > 0.96) val = 0.96;
+    else if (val < -0.96) val = -0.96;
+    normalized.writeInt16LE(Math.round(val < 0 ? val * 32768 : val * 32767), dataOffset + i * 2);
+  }
+  return { ok: true, wavBuffer: normalized, durationMs, rms };
+}
+
+async function fetchElevenLabsS2sStream(params: {
+  wavBuffer: Buffer;
+  voiceId: string;
+  modelId: string;
+  signal?: AbortSignal;
+}): Promise<globalThis.Response> {
+  const { wavBuffer, voiceId, modelId, signal } = params;
+  const form = new FormData();
+  form.append('audio', new Blob([new Uint8Array(wavBuffer)], { type: 'audio/wav' }), 'utterance.wav');
+  form.append('model_id', modelId);
+  // ElevenLabs official Speech-to-Speech noise isolation: strips room hum/bleed before conversion
+  form.append('remove_background_noise', 'true');
+  form.append(
+    'voice_settings',
+    JSON.stringify({
+      stability: 0.6,
+      similarity_boost: 0.78,
+      style: 0,
+      use_speaker_boost: true,
+    }),
+  );
+  return fetch(
+    `https://api.elevenlabs.io/v1/speech-to-speech/${encodeURIComponent(voiceId)}/stream?output_format=ulaw_8000`,
+    {
+      method: 'POST',
+      headers: {
+        'xi-api-key': stripWrappingQuotes(process.env.ELEVENLABS_API_KEY || ''),
+      },
+      body: form,
+      signal,
+    },
+  );
+}
+
 async function streamElevenLabsSpeechToSpeech(params: {
   wavBuffer: Buffer;
   voiceId: string;
@@ -4751,29 +4858,50 @@ async function streamElevenLabsSpeechToSpeech(params: {
   browserWs?: WebSocket | null;
   sendPreviewToBrowser: boolean;
   signal?: AbortSignal;
-}): Promise<{ estimatedCostCents: number; audioDurationMs?: number; aborted?: boolean }> {
-  const { wavBuffer, voiceId, callSid, baseUrl, browserWs, sendPreviewToBrowser, signal } = params;
+}): Promise<{ estimatedCostCents: number; audioDurationMs?: number; aborted?: boolean; skipped?: boolean; modelId?: string }> {
+  const { wavBuffer: rawWav, voiceId, callSid, baseUrl, browserWs, sendPreviewToBrowser, signal } = params;
   if (signal?.aborted) return { estimatedCostCents: 0, aborted: true };
-  const form = new FormData();
-  form.append('audio', new Blob([new Uint8Array(wavBuffer)], { type: 'audio/wav' }), 'utterance.wav');
-  form.append('model_id', 'eleven_multilingual_sts_v2');
-  form.append('voice_settings', JSON.stringify({ stability: 0.5, similarity_boost: 0.78 }));
 
-  const resp = await fetch(
-    `https://api.elevenlabs.io/v1/speech-to-speech/${encodeURIComponent(voiceId)}/stream?output_format=ulaw_8000`,
-    {
-      method: 'POST',
-      headers: {
-        'xi-api-key': process.env.ELEVENLABS_API_KEY || '',
-      },
-      body: form,
-      signal,
-    },
-  );
-  if (!resp.ok || !resp.body) {
-    const errText = await resp.text().catch(() => '');
-    throw new Error(`ElevenLabs Speech-to-Speech failed (${resp.status}): ${errText}`);
+  const checked = analyzeAndNormalizeS2sWav(rawWav);
+  if (!checked.ok) {
+    return { estimatedCostCents: 0, skipped: true };
   }
+
+  // Prefer ElevenLabs current Voice Changer v2 model; fall back cleanly to English STS v2 if unavailable.
+  // Avoid deprecated multilingual v1 by default for English calls because noisy frames hallucinate foreign syllables.
+  const configuredModel = (process.env.ELEVENLABS_STS_MODEL_ID || '').trim();
+  const modelCandidates = configuredModel
+    ? [configuredModel, 'eleven_english_sts_v2']
+    : ['eleven_voice_changer_v2', 'eleven_english_sts_v2'];
+  const uniqueModels = Array.from(new Set(modelCandidates));
+
+  let resp: globalThis.Response | null = null;
+  let usedModel = uniqueModels[0];
+  let lastErrText = '';
+  for (let i = 0; i < uniqueModels.length; i++) {
+    const modelId = uniqueModels[i];
+    usedModel = modelId;
+    resp = await fetchElevenLabsS2sStream({
+      wavBuffer: checked.wavBuffer,
+      voiceId,
+      modelId,
+      signal,
+    });
+    if (resp.ok && resp.body) break;
+    lastErrText = await resp.text().catch(() => '');
+    const isModelUnavailable =
+      i < uniqueModels.length - 1 &&
+      (resp.status === 400 || resp.status === 404 || resp.status === 422) &&
+      /model|not found|invalid|unsupported/i.test(lastErrText);
+    if (!isModelUnavailable) {
+      throw new Error(`ElevenLabs Speech-to-Speech failed (${resp.status}, ${modelId}): ${lastErrText.slice(0, 220)}`);
+    }
+    console.warn(`[ElevenLabs S2S] Model ${modelId} unavailable (${resp.status}), retrying with ${uniqueModels[i + 1]}`);
+  }
+  if (!resp || !resp.ok || !resp.body) {
+    throw new Error(`ElevenLabs Speech-to-Speech failed (${resp?.status || 0}): ${lastErrText.slice(0, 220)}`);
+  }
+
   const reader = resp.body.getReader();
   const collectedMulaw: Buffer[] = [];
   let sentToTwilio = false;
@@ -4799,11 +4927,15 @@ async function streamElevenLabsSpeechToSpeech(params: {
     }
   }
   if (signal?.aborted) return { estimatedCostCents: 0, aborted: true };
+  if (sentToTwilio) {
+    flushTwilioStreamTail(callSid);
+  }
   await deliverMulawFallbackIfNeeded({ callSid, sentToTwilio, mulawChunks: collectedMulaw, baseUrl });
-  const approxSec = Math.max(1, wavBuffer.length / 32000);
+  const approxSec = Math.max(1, checked.durationMs / 1000);
   return {
     estimatedCostCents: Number((approxSec * 0.35).toFixed(3)),
     audioDurationMs: Math.round(s2sBytesSent / 8),
+    modelId: usedModel,
   };
 }
 
@@ -8016,7 +8148,11 @@ async function startServer() {
         const providerCallId = req.params.providerCallId;
         const baseUrl = getBaseUrl(req);
         let rec = liveCallStore.get(providerCallId);
-        if (!rec || rec.workspaceId !== req.workspace!.id || rec.ownerUserId !== req.user!.uid) {
+        if (!rec) {
+          res.status(410).json({ error: 'Incoming call expired or was already handled. Ask the caller to ring again.' });
+          return;
+        }
+        if (rec.workspaceId !== req.workspace!.id || rec.ownerUserId !== req.user!.uid) {
           res.status(403).json({ error: 'This incoming call does not belong to your account.' });
           return;
         }
@@ -8041,7 +8177,6 @@ async function startServer() {
           }
         }
 
-        rec.status = 'active';
         rec.billingAccessToken = req.accessToken;
         rec.voiceMode = 'cloned-live';
         rec.updatedAt = Date.now();
@@ -8070,6 +8205,8 @@ async function startServer() {
 
         let ansResp = await sendAnswerUpdate();
         if (!ansResp.ok) {
+          const firstErr = await ansResp.text().catch(() => '');
+          console.warn(`[Inbound Answer] ${laml.label} ${providerCallId} failed (${ansResp.status}): ${firstErr.slice(0, 200)}`);
           let state = await fetchTwilioCallState(laml, providerCallId, true).catch(() => ({
             found: false,
             mappedStatus: 'completed' as const,
@@ -8086,20 +8223,16 @@ async function startServer() {
           }
           if (!ansResp.ok) {
             if (state.found && (state.mappedStatus === 'active' || state.mappedStatus === 'ringing')) {
-              if (rec) {
-                rec.status = 'ringing';
-                rec.updatedAt = Date.now();
-              }
+              rec.status = 'ringing';
+              rec.updatedAt = Date.now();
               res.status(409).json({
                 error:
                   `Caller is on ${laml.label}’s verification prompt right now. Keep this popup open and click Answer once connected.`,
               });
               return;
             }
-            if (rec) {
-              rec.status = 'completed';
-              rec.updatedAt = Date.now();
-            }
+            rec.status = 'completed';
+            rec.updatedAt = Date.now();
             broadcastCallStatus(
               { providerCallId, status: 'completed', rawStatus: 'caller-hung-up', provider: laml.provider },
               rec.workspaceId,
@@ -8112,6 +8245,7 @@ async function startServer() {
       } else if (rec?.provider === 'telnyx' && process.env.TELNYX_API_KEY) {
         const telnyxStreamToken = signMediaStreamToken(providerCallId, 'telnyx');
         const telnyxStreamUrl = `${baseUrl.replace(/^http/i, 'ws')}/api/telnyx/media-stream?sig=${encodeURIComponent(signTelnyxStreamSecret())}&token=${encodeURIComponent(telnyxStreamToken)}`;
+        rec.telnyxStreamRequestedAt = Date.now();
         const ansResp = await fetch(
           `https://api.telnyx.com/v2/calls/${encodeURIComponent(providerCallId)}/actions/answer`,
           {
@@ -8132,11 +8266,17 @@ async function startServer() {
           },
         );
         if (!ansResp.ok) {
-          const errText = await ansResp.text();
-          res.status(422).json({ error: `Call Server 1 answer error: ${errText}` });
+          rec.telnyxStreamRequestedAt = undefined;
+          rec.status = 'ringing';
+          rec.updatedAt = Date.now();
+          const errText = await ansResp.text().catch(() => '');
+          console.warn(`[Inbound Answer] Telnyx ${providerCallId} failed (${ansResp.status}): ${errText.slice(0, 260)}`);
+          res.status(422).json({ error: `Call Server 1 answer error (${ansResp.status}): ${errText.slice(0, 180) || 'Call could not be answered.'}` });
           return;
         }
       }
+      rec.status = 'active';
+      rec.updatedAt = Date.now();
       let inboundLogId = '';
       if (isSupabaseServerConfigured() && req.workspace?.id && req.user?.uid) {
         try {
@@ -10365,7 +10505,11 @@ async function startServer() {
           rec.updatedAt = Date.now();
           void persistCallStatusToDb(callId, 'active');
           startCallBillingMeter(callId);
-          if (process.env.TELNYX_API_KEY && !twilioLiveStreams.get(callId)?.bidirectional) {
+          const streamAlreadyStarting = Boolean(
+            rec.telnyxStreamRequestedAt && Date.now() - rec.telnyxStreamRequestedAt < 10_000,
+          );
+          if (process.env.TELNYX_API_KEY && !twilioLiveStreams.get(callId)?.bidirectional && !streamAlreadyStarting) {
+            rec.telnyxStreamRequestedAt = Date.now();
             const baseUrl = getBaseUrl(req);
             const telnyxStreamToken = signMediaStreamToken(callId, 'telnyx');
             const telnyxStreamUrl = `${baseUrl.replace(/^http/i, 'ws')}/api/telnyx/media-stream?sig=${encodeURIComponent(signTelnyxStreamSecret())}&token=${encodeURIComponent(telnyxStreamToken)}`;
@@ -13798,7 +13942,11 @@ export class ErrorOverlay {}
           if (msg.type === 's2s_utterance' && msg.wavBase64) {
             sessionObj.lastMicAudioAt = Date.now();
             const wavBuf = Buffer.from(msg.wavBase64, 'base64');
-            if (wavBuf.length < 400) return;
+            // Require at least ~250ms of 16kHz PCM16 WAV (44-byte header + 8000 bytes) to avoid noise hallucinations
+            if (wavBuf.length < 8044) {
+              safeSend({ type: 'spoken', text: '', aborted: true, pacerRemainingMs: 0 });
+              return;
+            }
 
             const canUseElevenS2S =
               Boolean(process.env.ELEVENLABS_API_KEY) &&
@@ -13806,32 +13954,56 @@ export class ErrorOverlay {}
               Boolean(sessionObj.voiceId && !sessionObj.voiceId.startsWith('gemini-'));
 
             if (canUseElevenS2S) {
-              safeSend({ type: 'synthesizing', text: 'Direct speech-to-speech...' });
-              sessionObj.ttsInFlightCount += 1;
-              try {
-                const resS2S = await streamElevenLabsSpeechToSpeech({
-                  wavBuffer: wavBuf,
-                  voiceId: sessionObj.voiceId,
-                  callSid: sessionObj.callSid,
-                  baseUrl: sessionObj.baseUrl,
-                  browserWs: ws,
-                  sendPreviewToBrowser: sessionObj.mode === 'local-preview' || sessionObj.monitorSelf,
-                });
-                const pacerRemainingMs = twilioLiveStreams.get(sessionObj.callSid)?.pacer.getRemainingMs() || 0;
-                if (sessionObj.mode === 'pstn') {
-                  markOutboundEchoGuard(sessionObj.callSid, Math.max(220, pacerRemainingMs + 220));
+              const prevQueue = sessionObj.s2sQueue || Promise.resolve();
+              const runS2sTurn = async () => {
+                if (sessionObj.closed) return;
+                const abortCtrl = new AbortController();
+                sessionObj.activeTtsAbort = abortCtrl;
+                sessionObj.ttsInFlightCount += 1;
+                safeSend({ type: 'synthesizing', text: 'Direct speech-to-speech...' });
+                try {
+                  const resS2S = await streamElevenLabsSpeechToSpeech({
+                    wavBuffer: wavBuf,
+                    voiceId: sessionObj.voiceId,
+                    callSid: sessionObj.callSid,
+                    baseUrl: sessionObj.baseUrl,
+                    browserWs: ws,
+                    sendPreviewToBrowser: sessionObj.mode === 'local-preview' || sessionObj.monitorSelf,
+                    signal: abortCtrl.signal,
+                  });
+                  if (resS2S.skipped || resS2S.aborted) {
+                    safeSend({ type: 'spoken', text: '', aborted: true, pacerRemainingMs: 0 });
+                    return;
+                  }
+                  const pacerRemainingMs = twilioLiveStreams.get(sessionObj.callSid)?.pacer.getRemainingMs() || 0;
+                  if (sessionObj.mode === 'pstn') {
+                    markOutboundEchoGuard(sessionObj.callSid, Math.max(220, pacerRemainingMs + 220));
+                  }
+                  safeSend({
+                    type: 'spoken',
+                    text: '(Direct Speech-to-Speech)',
+                    provider: 'elevenlabs-s2s',
+                    estimatedCostCents: resS2S.estimatedCostCents,
+                    audioDurationMs: resS2S.audioDurationMs,
+                    pacerRemainingMs,
+                  });
+                } catch (s2sErr) {
+                  if (!abortCtrl.signal.aborted) {
+                    console.warn('[ElevenLabs S2S] turn error:', s2sErr instanceof Error ? s2sErr.message : s2sErr);
+                    const formatted = formatFriendlyError(s2sErr, 'Direct Speech-to-Speech failed.');
+                    safeSend({ type: 'error', message: formatted.message });
+                  }
+                  safeSend({ type: 'spoken', text: '', aborted: true, pacerRemainingMs: 0 });
+                } finally {
+                  if (sessionObj.activeTtsAbort === abortCtrl) {
+                    sessionObj.activeTtsAbort = null;
+                  }
+                  sessionObj.ttsInFlightCount = Math.max(0, sessionObj.ttsInFlightCount - 1);
                 }
-                safeSend({
-                  type: 'spoken',
-                  text: '(Direct Speech-to-Speech)',
-                  provider: 'elevenlabs-s2s',
-                  estimatedCostCents: resS2S.estimatedCostCents,
-                  audioDurationMs: resS2S.audioDurationMs,
-                  pacerRemainingMs,
-                });
-              } finally {
-                sessionObj.ttsInFlightCount = Math.max(0, sessionObj.ttsInFlightCount - 1);
-              }
+              };
+              const nextQueue = prevQueue.then(runS2sTurn, runS2sTurn);
+              sessionObj.s2sQueue = nextQueue;
+              await nextQueue;
             } else {
               if (!sessionObj.sentNotice) {
                 sessionObj.sentNotice = true;
