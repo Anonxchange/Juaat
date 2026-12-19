@@ -1763,6 +1763,8 @@ export function DialerPanel({
       }
     } else if (lastCallStatus.status === 'completed' || lastCallStatus.status === 'failed') {
       handledStatusSeqRef.current = lastCallStatus.seq;
+      clearEchoGuardWindow();
+      setTwilioStreamConnected(false);
       stopOutboundRing();
       stopLiveMicSession();
       closeLiveWs();
@@ -1782,7 +1784,9 @@ export function DialerPanel({
       pendingOpeningClipRef.current = null;
       activeCallRef.current = null;
       setActiveCall(null);
+      setConversionDelayMs(null);
       setLastSpokenText('');
+      setEngineNotice('');
     }
   }, [lastCallStatus, activeCall]);
 
@@ -3043,7 +3047,7 @@ export function DialerPanel({
 
         // Path A1 (STT -> TTS): Truly continuous 32ms live mic PCM16 stream so Deepgram acoustic baseline never drops syllables
         if (isStreamingStt) {
-          const trailingSilenceMs = deepgramConfiguredRef.current ? 1250 : 520;
+          const trailingSilenceMs = deepgramConfiguredRef.current ? 950 : 520;
           if (session.speechDetected && !confirmedVoice && now - session.lastVoiceAt >= trailingSilenceMs) {
             session.speechDetected = false;
             session.preRoll = [];
@@ -3134,8 +3138,8 @@ export function DialerPanel({
           const segAgeMs = now - session.segmentStartedAt;
           if (!isVoice) {
             if (!session.silenceSince) session.silenceSince = now;
-            // Allow natural mid-sentence pauses (~1.1s), or cut cleanly at a brief pause after 12s
-            if (now - session.silenceSince >= 1100 || (segAgeMs >= 12000 && now - session.silenceSince >= 220)) {
+            // Allow natural mid-sentence pauses (~750ms), or cut cleanly at a brief pause after 12s
+            if (now - session.silenceSince >= 750 || (segAgeMs >= 12000 && now - session.silenceSince >= 220)) {
               flushUtteranceChunks(false);
               return;
             }

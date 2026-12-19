@@ -306,10 +306,19 @@ export function verifyCarrierWebhookSignature(
     return { ok: true };
   }
 
-  const sigHeader = String(
-    req.headers['x-signalwire-signature'] || req.headers['x-twilio-signature'] || '',
-  ).trim();
-  if (!sigHeader) {
+  const sigHeaders = Array.from(
+    new Set(
+      [
+        req.headers['x-signalwire-signature'],
+        req.headers['x-signalwire-sha256-signature'],
+        req.headers['x-twilio-signature'],
+      ]
+        .flatMap((v) => (Array.isArray(v) ? v : [v]))
+        .map((v) => String(v || '').trim())
+        .filter(Boolean),
+    ),
+  );
+  if (sigHeaders.length === 0) {
     return { ok: false, reason: 'Missing SignalWire/Twilio signature header.' };
   }
 
@@ -329,6 +338,8 @@ export function verifyCarrierWebhookSignature(
   }
   const urlCandidates = Array.from(new Set(candidateList));
 
+  const matchesAnySig = (digest: string) => sigHeaders.some((sig) => safeTimingEqual(sig, digest));
+
   for (const candidateUrl of urlCandidates) {
     const compatData = buildCompatibilityPayloadUrlAndParams(candidateUrl, bodyObj);
     const sha1B64 = crypto.createHmac('sha1', key).update(compatData).digest('base64');
@@ -336,10 +347,10 @@ export function verifyCarrierWebhookSignature(
     const sha256B64 = crypto.createHmac('sha256', key).update(compatData).digest('base64');
     const sha256Hex = crypto.createHmac('sha256', key).update(compatData).digest('hex');
     if (
-      safeTimingEqual(sigHeader, sha1B64) ||
-      safeTimingEqual(sigHeader, sha1Hex) ||
-      safeTimingEqual(sigHeader, sha256B64) ||
-      safeTimingEqual(sigHeader, sha256Hex)
+      matchesAnySig(sha1B64) ||
+      matchesAnySig(sha1Hex) ||
+      matchesAnySig(sha256B64) ||
+      matchesAnySig(sha256Hex)
     ) {
       return { ok: true };
     }
@@ -352,10 +363,10 @@ export function verifyCarrierWebhookSignature(
     const rawHmacSha256Hex = crypto.createHmac('sha256', key).update(rawBody).digest('hex');
     const rawHmacSha256B64 = crypto.createHmac('sha256', key).update(rawBody).digest('base64');
     if (
-      safeTimingEqual(sigHeader, rawHmacSha1B64) ||
-      safeTimingEqual(sigHeader, rawHmacSha1Hex) ||
-      safeTimingEqual(sigHeader, rawHmacSha256Hex) ||
-      safeTimingEqual(sigHeader, rawHmacSha256B64)
+      matchesAnySig(rawHmacSha1B64) ||
+      matchesAnySig(rawHmacSha1Hex) ||
+      matchesAnySig(rawHmacSha256Hex) ||
+      matchesAnySig(rawHmacSha256B64)
     ) {
       return { ok: true };
     }
@@ -368,13 +379,73 @@ export function verifyCarrierWebhookSignature(
         .createHmac('sha256', key)
         .update(candidateUrl + rawBody)
         .digest('hex');
-      if (safeTimingEqual(sigHeader, urlRawSha1B64) || safeTimingEqual(sigHeader, urlRawSha256Hex)) {
+      const urlRawSha256B64 = crypto
+        .createHmac('sha256', key)
+        .update(candidateUrl + rawBody)
+        .digest('base64');
+      if (
+        matchesAnySig(urlRawSha1B64) ||
+        matchesAnySig(urlRawSha256Hex) ||
+        matchesAnySig(urlRawSha256B64)
+      ) {
         return { ok: true };
       }
     }
   }
 
   return { ok: false, reason: 'Invalid SignalWire/Twilio webhook signature.' };
+}
+
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
+export function verifyTelnyxWebhookSignature(
+  req: AuthedWorkspaceRequest,
+): { ok: boolean; reason?: string } {
+  const sharedSecret = (process.env.WEBHOOK_SECRET || '').trim();
+  const providedSecret = req.headers['x-webhook-secret'];
+  if (sharedSecret && safeCompareSecret(providedSecret, sharedSecret)) {
+    return { ok: true };
+  }
+
+  const publicKeyB64 = (process.env.TELNYX_PUBLIC_KEY || '').trim();
+  if (!publicKeyB64) {
+    if (process.env.REQUIRE_WEBHOOK_SIGNATURES === 'true') {
+      return { ok: false, reason: 'Telnyx public key is not configured.' };
+    }
+    if (sharedSecret) {
+      return { ok: false, reason: 'Invalid webhook secret.' };
+    }
+    return { ok: true };
+  }
+
+  const sigHeader = String(req.headers['telnyx-signature-ed25519'] || '').trim();
+  const timestampHeader = String(req.headers['telnyx-timestamp'] || '').trim();
+  if (!sigHeader || !timestampHeader) {
+    return { ok: false, reason: 'Missing Telnyx signature headers.' };
+  }
+
+  const tsSec = Number(timestampHeader);
+  if (!Number.isFinite(tsSec) || Math.abs(Date.now() / 1000 - tsSec) > 300) {
+    return { ok: false, reason: 'Telnyx webhook timestamp expired or invalid.' };
+  }
+
+  const rawBody = typeof req.rawBody === 'string' ? req.rawBody : JSON.stringify(req.body ?? {});
+  const signedPayload = Buffer.from(`${timestampHeader}|${rawBody}`, 'utf8');
+
+  try {
+    const rawKey = Buffer.from(publicKeyB64, 'base64');
+    const spkiDer =
+      rawKey.length === 32 ? Buffer.concat([ED25519_SPKI_PREFIX, rawKey]) : rawKey;
+    const keyObject = crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
+    const sigBytes = Buffer.from(sigHeader, 'base64');
+    const valid = crypto.verify(null, signedPayload, keyObject, sigBytes);
+    if (!valid) {
+      return { ok: false, reason: 'Invalid Telnyx webhook signature.' };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: 'Malformed Telnyx signature or public key.' };
+  }
 }
 
 // =============================================================================

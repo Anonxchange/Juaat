@@ -29,10 +29,12 @@ class RelayToneMicProcessor extends AudioWorkletProcessor {
     this._prevX = 0;
     this._prevY = 0;
 
-    // 2nd-order Butterworth Low-Pass anti-aliasing filter (fc = 7200Hz) when downsampling
+    // Cascaded 4th-order Butterworth Low-Pass anti-aliasing filter (fc = 7200Hz, -24dB/oct) when downsampling
     this._useAaf = sampleRate > 16500;
     this._aafZ1 = 0;
     this._aafZ2 = 0;
+    this._aaf2Z1 = 0;
+    this._aaf2Z2 = 0;
     if (this._useAaf) {
       const fc = Math.min(7200, sampleRate * 0.43);
       const K = Math.tan((Math.PI * fc) / sampleRate);
@@ -76,6 +78,8 @@ class RelayToneMicProcessor extends AudioWorkletProcessor {
     const b0 = this._b0, b1 = this._b1, b2 = this._b2, a1 = this._a1, a2 = this._a2;
     let z1 = this._aafZ1;
     let z2 = this._aafZ2;
+    let z21 = this._aaf2Z1;
+    let z22 = this._aaf2Z2;
     let writePos = this._inLen;
 
     for (let i = 0; i < channel.length; i++) {
@@ -86,9 +90,12 @@ class RelayToneMicProcessor extends AudioWorkletProcessor {
 
       let out = hp;
       if (useAaf) {
-        out = b0 * hp + z1;
-        z1 = b1 * hp - a1 * out + z2;
-        z2 = b2 * hp - a2 * out;
+        const s1 = b0 * hp + z1;
+        z1 = b1 * hp - a1 * s1 + z2;
+        z2 = b2 * hp - a2 * s1;
+        out = b0 * s1 + z21;
+        z21 = b1 * s1 - a1 * out + z22;
+        z22 = b2 * s1 - a2 * out;
       }
       this._inBuf[writePos++] = out;
     }
@@ -96,6 +103,8 @@ class RelayToneMicProcessor extends AudioWorkletProcessor {
     this._prevY = prevY;
     this._aafZ1 = z1;
     this._aafZ2 = z2;
+    this._aaf2Z1 = z21;
+    this._aaf2Z2 = z22;
     this._inLen = writePos;
 
     const ratio = this._ratio;

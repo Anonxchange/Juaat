@@ -16,7 +16,20 @@ import {
   AlertTriangle,
   Palette,
   Globe,
+  Bell,
+  BellOff,
+  BellRing,
 } from 'lucide-react';
+import {
+  getBrowserNotificationPermission,
+  isBrowserNotificationEnabled,
+  isBrowserNotificationPromptDismissed,
+  requestBrowserNotificationPermission,
+  setBrowserNotificationEnabled,
+  setBrowserNotificationPromptDismissed,
+  showBrowserNotification,
+  type BrowserNotificationPermissionState,
+} from './utils/browserNotifications';
 import { formatCallServerLabel } from './utils/serverLabels';
 import {
   getSupabaseAccessToken,
@@ -175,6 +188,20 @@ export default function App() {
   const inboundRingStopRef = useRef<(() => void) | null>(null);
   const inboundRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncedInitialTelephonyRef = useRef(false);
+  const activeTabRef = useRef<ActiveTab>(activeTab);
+  const incomingCallNotifRef = useRef<Notification | null>(null);
+  const lastWalletNotifKeyRef = useRef<string>('');
+
+  const [notifPermission, setNotifPermission] = useState<BrowserNotificationPermissionState>(() =>
+    getBrowserNotificationPermission(),
+  );
+  const [notifEnabled, setNotifEnabled] = useState<boolean>(() => isBrowserNotificationEnabled());
+  const [showNotifPrompt, setShowNotifPrompt] = useState<boolean>(
+    () =>
+      getBrowserNotificationPermission() === 'default' && !isBrowserNotificationPromptDismissed(),
+  );
+  const [notifFeedback, setNotifFeedback] = useState<string>('');
+  const [requestingNotif, setRequestingNotif] = useState<boolean>(false);
 
   const clearInboundRetry = useCallback(() => {
     if (inboundRetryTimerRef.current) {
@@ -196,11 +223,126 @@ export default function App() {
   }, [ownedNumbers]);
 
   useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
     incomingCallRef.current = incomingCall;
     if (!incomingCall) {
       clearInboundRetry();
+      if (incomingCallNotifRef.current) {
+        try {
+          incomingCallNotifRef.current.close();
+        } catch {
+          // ignore
+        }
+        incomingCallNotifRef.current = null;
+      }
     }
   }, [incomingCall, clearInboundRetry]);
+
+  useEffect(() => {
+    if (!notifFeedback) return;
+    const timer = setTimeout(() => setNotifFeedback(''), 5500);
+    return () => clearTimeout(timer);
+  }, [notifFeedback]);
+
+  useEffect(() => {
+    const syncPermission = () => {
+      const next = getBrowserNotificationPermission();
+      setNotifPermission((prev) => (prev === next ? prev : next));
+      if (next !== 'default') {
+        setShowNotifPrompt(false);
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') syncPermission();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    let cancelled = false;
+    let permStatus: PermissionStatus | null = null;
+    if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+      void navigator.permissions
+        .query({ name: 'notifications' as PermissionName })
+        .then((status) => {
+          if (cancelled) return;
+          permStatus = status;
+          status.onchange = syncPermission;
+        })
+        .catch(() => {
+          // ignore unsupported Permissions API queries
+        });
+    }
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (permStatus) permStatus.onchange = null;
+    };
+  }, []);
+
+  const handleEnableBrowserNotifications = useCallback(async () => {
+    if (requestingNotif) return;
+    setRequestingNotif(true);
+    setNotifFeedback('');
+    try {
+      const result = await requestBrowserNotificationPermission();
+      setNotifPermission(result);
+      if (result === 'granted') {
+        setNotifEnabled(true);
+        setShowNotifPrompt(false);
+        setBrowserNotificationPromptDismissed(false);
+        showBrowserNotification({
+          title: 'Notifications enabled',
+          body: `You'll receive alerts for incoming calls and SMS messages in ${workspaceRef.current?.brandName || 'RelayTone'}.`,
+          tag: 'relaytone-notif-enabled',
+        });
+        setNotifFeedback('Browser notifications are now turned on.');
+      } else if (result === 'denied') {
+        setShowNotifPrompt(false);
+        setNotifFeedback(
+          'Notifications are blocked by your browser. Click the site settings icon in the address bar to allow them.',
+        );
+      } else if (result === 'unsupported') {
+        setShowNotifPrompt(false);
+        setNotifFeedback('Browser notifications are not supported in this window.');
+      } else {
+        setNotifFeedback('Notification permission was not granted yet.');
+      }
+    } finally {
+      setRequestingNotif(false);
+    }
+  }, [requestingNotif]);
+
+  const handleDismissNotifPrompt = useCallback(() => {
+    setShowNotifPrompt(false);
+    setBrowserNotificationPromptDismissed(true);
+  }, []);
+
+  const handleHeaderBellClick = useCallback(() => {
+    const current = getBrowserNotificationPermission();
+    setNotifPermission(current);
+    if (current === 'unsupported') {
+      setNotifFeedback('Browser notifications are not supported in this window.');
+      return;
+    }
+    if (current === 'denied') {
+      setNotifFeedback(
+        'Notifications are blocked in your browser settings. Allow notifications for this site to receive alerts.',
+      );
+      return;
+    }
+    if (current === 'default') {
+      setBrowserNotificationPromptDismissed(false);
+      setShowNotifPrompt(true);
+      return;
+    }
+    const next = !notifEnabled;
+    setNotifEnabled(next);
+    setBrowserNotificationEnabled(next);
+    setNotifFeedback(
+      next ? 'Browser notifications turned on.' : 'Browser notifications muted.',
+    );
+  }, [notifEnabled]);
 
   const stopInboundRing = useCallback(() => {
     if (inboundRingStopRef.current) {
@@ -815,9 +957,28 @@ export default function App() {
       stopInboundRing();
       setIncomingError('');
       inboundRingStopRef.current = startInboundRingtone();
+      const displayCaller = matchedContact?.name || payload.contactName || payload.fromPhone;
       setIncomingCall({
         ...payload,
         contactName: matchedContact?.name || payload.contactName || '',
+      });
+      if (incomingCallNotifRef.current) {
+        try {
+          incomingCallNotifRef.current.close();
+        } catch {
+          // ignore
+        }
+      }
+      incomingCallNotifRef.current = showBrowserNotification({
+        title: 'Incoming Call',
+        body: payload.toPhone
+          ? `${displayCaller} is calling ${payload.toPhone}`
+          : `${displayCaller} is calling`,
+        tag: `call-${payload.providerCallId}`,
+        requireInteraction: true,
+        onClick: () => {
+          setActiveTab('dialer');
+        },
       });
     };
 
@@ -908,6 +1069,28 @@ export default function App() {
                   }
                   if (payload.lowBalance || payload.exhausted) {
                     setLiveWalletAlert(payload);
+                    const alertKey = payload.exhausted
+                      ? `zero-${payload.providerCallId || 'wallet'}`
+                      : 'low-balance';
+                    if (lastWalletNotifKeyRef.current !== alertKey) {
+                      lastWalletNotifKeyRef.current = alertKey;
+                      showBrowserNotification({
+                        title: payload.exhausted
+                          ? 'Prepaid balance reached $0.00'
+                          : 'Low prepaid balance',
+                        body: payload.exhausted
+                          ? 'Calling, SMS, and number purchases are paused until you top up.'
+                          : `Balance is $${(payload.balanceCents / 100).toFixed(2)}. Top up soon to avoid interruptions.`,
+                        tag: `wallet-${alertKey}`,
+                        onClick: () => setActiveTab('numbers'),
+                      });
+                    }
+                  } else if (
+                    typeof payload.balanceCents === 'number' &&
+                    typeof payload.lowBalanceThresholdCents === 'number' &&
+                    payload.balanceCents > payload.lowBalanceThresholdCents
+                  ) {
+                    lastWalletNotifKeyRef.current = '';
                   }
                   void fetchWorkspaceData();
                 } catch {
@@ -920,12 +1103,38 @@ export default function App() {
               try {
                 const payload = JSON.parse(dataLine.slice(6)) as {
                   id: string;
+                  fromPhone?: string;
                   toPhone?: string;
+                  body?: string;
                   provider?: string;
                 };
                 if (!matchesWorkspaceLine(payload.toPhone, payload.provider)) continue;
                 if (!payload.id || processedWebhookIds.current.has(payload.id)) continue;
                 processedWebhookIds.current.add(payload.id);
+                const senderDigits = normalizePhoneDigits(payload.fromPhone || '');
+                const matchedSender = senderDigits
+                  ? contactsRef.current.find(
+                      (c) => normalizePhoneDigits(c.phone) === senderDigits,
+                    )
+                  : undefined;
+                if (!document.hasFocus() || activeTabRef.current !== 'sms') {
+                  const senderLabel = matchedSender?.name || payload.fromPhone || 'New sender';
+                  const snippet = (payload.body || 'New text message received').trim();
+                  showBrowserNotification({
+                    title: `SMS from ${senderLabel}`,
+                    body: snippet.length > 120 ? `${snippet.slice(0, 117)}...` : snippet,
+                    tag: `sms-${payload.id}`,
+                    onClick: () => {
+                      if (payload.fromPhone) {
+                        setPrefillSms({
+                          phone: payload.fromPhone,
+                          name: matchedSender?.name || '',
+                        });
+                      }
+                      setActiveTab('sms');
+                    },
+                  });
+                }
                 // Server already persisted inbound SMS to Postgres; refresh workspace inbox.
                 void fetchWorkspaceData();
               } catch {
@@ -2351,6 +2560,41 @@ export default function App() {
 
             <button
               type="button"
+              onClick={handleHeaderBellClick}
+              className={`relative h-9 w-9 inline-flex items-center justify-center rounded-xl transition-colors shrink-0 ${
+                notifPermission === 'granted' && notifEnabled
+                  ? 'glass-control hover:bg-white/90 text-slate-700'
+                  : 'glass-control hover:bg-white/90 text-slate-500'
+              }`}
+              title={
+                notifPermission === 'granted'
+                  ? notifEnabled
+                    ? 'Browser notifications on — click to mute'
+                    : 'Browser notifications muted — click to enable'
+                  : notifPermission === 'denied'
+                    ? 'Browser notifications blocked in site settings'
+                    : notifPermission === 'unsupported'
+                      ? 'Browser notifications unavailable in this window'
+                      : 'Enable browser notifications'
+              }
+              aria-label="Browser notifications"
+            >
+              {notifPermission === 'granted' && notifEnabled ? (
+                <BellRing className={`w-4 h-4 ${activeTheme.iconText}`} />
+              ) : notifPermission === 'denied' || (notifPermission === 'granted' && !notifEnabled) ? (
+                <BellOff className="w-4 h-4" />
+              ) : (
+                <Bell className="w-4 h-4" />
+              )}
+              {notifPermission === 'default' && (
+                <span
+                  className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${activeTheme.primaryBg}`}
+                />
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setActiveTab('dialer')}
               className={`h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-white rounded-lg transition-colors whitespace-nowrap shrink-0 ${activeTheme.primaryBg} ${activeTheme.primaryHover}`}
             >
@@ -2797,6 +3041,78 @@ export default function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+      {!incomingCall && ((showNotifPrompt && notifPermission === 'default') || notifFeedback) && (
+        <div className="fixed bottom-5 right-5 z-40 flex flex-col items-end gap-2.5 w-[calc(100vw-2.5rem)] max-w-sm pointer-events-none">
+          {notifFeedback && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="pointer-events-auto w-full bg-slate-900/92 text-white backdrop-blur-md rounded-xl shadow-xl px-4 py-3 text-xs flex items-start gap-2.5"
+            >
+              <Bell className="w-4 h-4 text-teal-300 shrink-0 mt-0.5" />
+              <span className="leading-relaxed flex-1">{notifFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setNotifFeedback('')}
+                className="text-slate-400 hover:text-white shrink-0"
+                aria-label="Close message"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {showNotifPrompt && notifPermission === 'default' && (
+            <div
+              role="dialog"
+              aria-live="polite"
+              aria-label="Enable browser notifications"
+              className="pointer-events-auto w-full bg-white/95 backdrop-blur-xl border border-slate-200/90 rounded-2xl shadow-2xl p-4 space-y-3"
+            >
+              <div className="flex items-start gap-3">
+                <div
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${activeTheme.softBg} ${activeTheme.softText}`}
+                >
+                  <Bell className="w-5 h-5" />
+                </div>
+                <div className="flex-1 min-w-0 space-y-1">
+                  <div className="flex items-start justify-between gap-2">
+                    <h3 className="text-sm font-bold text-slate-900">Enable Notifications</h3>
+                    <button
+                      type="button"
+                      onClick={handleDismissNotifPrompt}
+                      className="text-slate-400 hover:text-slate-600 p-0.5 rounded-md transition-colors"
+                      aria-label="Dismiss notification prompt"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Get instant browser alerts for incoming calls, new SMS messages, and low-balance warnings even when this tab is in the background.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={handleDismissNotifPrompt}
+                  className="h-9 px-3 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors"
+                >
+                  Not now
+                </button>
+                <button
+                  type="button"
+                  disabled={requestingNotif}
+                  onClick={() => void handleEnableBrowserNotifications()}
+                  className={`h-9 px-3.5 text-xs font-semibold text-white rounded-lg transition-colors disabled:opacity-60 ${activeTheme.primaryBg} ${activeTheme.primaryHover}`}
+                >
+                  {requestingNotif ? 'Requesting...' : 'Allow Notifications'}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

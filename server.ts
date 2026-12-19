@@ -54,6 +54,7 @@ import {
   validateOutboundWorkerUrl,
   verifyCarrierWebhookSignature,
   verifyMediaStreamToken,
+  verifyTelnyxWebhookSignature,
   verifyUserOwnsCall,
   verifyWebSocketUpgradeSecurity,
   type AuthedWorkspaceRequest,
@@ -375,18 +376,40 @@ function emitWalletDebitAlert(
   );
 }
 
+const CALL_STATUS_RANK: Record<LiveCallRecord['status'], number> = {
+  ringing: 1,
+  active: 2,
+  completed: 3,
+  failed: 3,
+};
+
+function canAdvanceCallStatus(
+  current: LiveCallRecord['status'],
+  next: LiveCallRecord['status'],
+): boolean {
+  return CALL_STATUS_RANK[next] >= CALL_STATUS_RANK[current];
+}
+
+function closeTrackedMediaStream(providerCallId: string): void {
+  const activeStream = twilioLiveStreams.get(providerCallId);
+  if (!activeStream) return;
+  twilioLiveStreams.delete(providerCallId);
+  try {
+    activeStream.pacer.stop();
+  } catch {
+    // ignore
+  }
+  try {
+    activeStream.ws.close();
+  } catch {
+    // ignore
+  }
+}
+
 async function forceTerminateProviderCall(providerCallId: string, rec?: LiveCallRecord) {
   if (!providerCallId || providerCallId === 'local') return;
   try {
-    const activeStream = twilioLiveStreams.get(providerCallId);
-    if (activeStream) {
-      twilioLiveStreams.delete(providerCallId);
-      try {
-        activeStream.ws.close();
-      } catch {
-        // ignore
-      }
-    }
+    closeTrackedMediaStream(providerCallId);
     const laml = getLamlCallConfig(providerCallId);
     if (
       (rec?.provider === 'twilio' || rec?.provider === 'signalwire' || providerCallId.startsWith('CA')) &&
@@ -1973,7 +1996,7 @@ const LAUGH_TOKEN_PLACEHOLDER = '__RELAYTONE_LAUGH__';
 const EXPLICIT_LAUGH_TAG_RE =
   /\[(?:laughter|laugh(?:s|ing)?|giggle(?:s|ing)?|chuckle(?:s|ing)?|snicker(?:s|ing)?)\]|\((?:laughter|laugh(?:s|ing)?|giggle(?:s|ing)?|chuckle(?:s|ing)?|snicker(?:s|ing)?)\)|<(?:laughter|laugh(?:s|ing)?|giggle(?:s|ing)?|chuckle(?:s|ing)?)>|\*(?:laughter|laugh(?:s|ing)?|giggle(?:s|ing)?|chuckle(?:s|ing)?)\*/gi;
 const VERBAL_LAUGH_BURST_RE =
-  /(?:^|[\s,!?])(?:ha(?:\s*[.,]?\s*ha)+|he(?:\s*[.,]?\s*he)+|hi(?:\s*[.,]?\s*hi)+|haha+|hehe+|hihi+)(?=$|[\s.,!?])/gi;
+  /(?:^|[\s,!?])(?:ha(?:\s*[.,]?\s*ha)+|he(?:\s*[.,]?\s*he)+|haha+|hehe+)(?=$|[\s.,!?])/gi;
 const SHORT_NOISE_HALLUCINATION_RE =
   /^(?:he'?s|he’s|hes|he|his|she'?s|she’s|shes|it'?s|it’s|its|uh+|um+|hm+|mm+|ah+|oh|huh|the|a|an)$/i;
 
@@ -2078,44 +2101,44 @@ function cleanDeepgramAlternative(alt: DeepgramAlternativeInfo | undefined): str
       .filter((t) => t.text.length > 0);
 
     if (tokens.length > 0) {
-      // Preserve genuine laugh/giggle syllables (e.g. "Ha ha", "He he", "hehehe") before noise filtering
+      // Preserve genuine laugh/giggle syllables ("ha ha", "he he", "haha") without rewriting greetings like "hi hi"
       if (
         (tokens.length >= 2 &&
-          tokens.every((t) => /^(?:ha+|he+|hi+|haha+|hehe+|hihi+)$/i.test(t.bare))) ||
-        (tokens.length === 1 && /^(?:haha+|hehe+|hihi+)$/i.test(tokens[0].bare))
+          tokens.every((t) => /^(?:ha+|he+|haha+|hehe+)$/i.test(t.bare))) ||
+        (tokens.length === 1 && /^(?:haha+|hehe+)$/i.test(tokens[0].bare))
       ) {
         return '[laughter]';
       }
 
-      // Drop isolated breath/chuckle hallucinations like low-confidence "he's", "he", "uh", "the"
+      // Drop only low-confidence isolated breath/chuckle noise while keeping real short words intact
       if (tokens.length <= 2 && tokens.every((t) => SHORT_NOISE_HALLUCINATION_RE.test(t.bare))) {
         const maxConf = Math.max(...tokens.map((t) => t.confidence));
         const hasPronounNoise = tokens.some((t) => /^(?:he'?s|he’s|hes|he|his|she'?s|she’s|shes|it'?s|it’s|its)$/i.test(t.bare));
-        if (tokens.length === 1 && (maxConf < (hasPronounNoise ? 0.90 : 0.72))) {
+        if (tokens.length === 1 && maxConf < (hasPronounNoise ? 0.55 : 0.52)) {
           return '';
         }
-        if (tokens.length === 2 && hasPronounNoise && maxConf < 0.76) {
+        if (tokens.length === 2 && hasPronounNoise && maxConf < 0.48) {
           return '';
         }
       }
 
       // Drop single ultra-low-confidence background clicks/breaths
-      if (tokens.length === 1 && tokens[0].confidence < 0.54) {
+      if (tokens.length === 1 && tokens[0].confidence < 0.42) {
         return '';
       }
 
-      // Trim spurious low-confidence leading/trailing hallucination tokens like "he's" attached to a real sentence
+      // Trim only ultra-low-confidence leading/trailing noise tokens so real words like "He's" or "The" stay intact
       while (
         tokens.length >= 2 &&
         SHORT_NOISE_HALLUCINATION_RE.test(tokens[0].bare) &&
-        tokens[0].confidence < 0.62
+        tokens[0].confidence < 0.35
       ) {
         tokens.shift();
       }
       while (
         tokens.length >= 2 &&
         SHORT_NOISE_HALLUCINATION_RE.test(tokens[tokens.length - 1].bare) &&
-        tokens[tokens.length - 1].confidence < 0.58
+        tokens[tokens.length - 1].confidence < 0.35
       ) {
         tokens.pop();
       }
@@ -2135,11 +2158,11 @@ function cleanDeepgramAlternative(alt: DeepgramAlternativeInfo | undefined): str
   if (
     bareWords.length === 1 &&
     SHORT_NOISE_HALLUCINATION_RE.test(bareWords[0]) &&
-    altConf < 0.88
+    altConf < 0.55
   ) {
     return '';
   }
-  if (bareWords.length <= 1 && altConf < 0.54) {
+  if (bareWords.length <= 1 && altConf < 0.42) {
     return '';
   }
   return sanitizeTranscriptPhrase(rawTranscript);
@@ -3379,7 +3402,7 @@ function createElevenLabsLiveBridge(): ElevenLabsLiveBridge {
           socket.send(
             JSON.stringify({
               text: ' ',
-              voice_settings: { stability: 0.45, similarity_boost: 0.75 },
+              voice_settings: { stability: 0.45, similarity_boost: 0.75, style: 0 },
               generation_config: { chunk_length_schedule: [45, 80, 120, 180] },
             }),
           );
@@ -4244,7 +4267,7 @@ async function streamTextToCallAndBrowser(params: {
         ttsWs.send(
           JSON.stringify({
             text: ' ',
-            voice_settings: { stability: 0.45, similarity_boost: 0.75 },
+            voice_settings: { stability: 0.45, similarity_boost: 0.75, style: 0 },
             generation_config: { chunk_length_schedule: [50, 90, 140, 200] },
           }),
         );
@@ -4903,11 +4926,11 @@ function analyzeAndNormalizeS2sWav(wavBuffer: Buffer): {
   return { ok: true, wavBuffer: outBuf, durationMs, rms, rawHash };
 }
 
-function getElevenLabsVcLatencyLevel(): number {
-  const raw = process.env.ELEVENLABS_VC_LATENCY;
-  if (raw === undefined || raw === '') return 2;
+function getElevenLabsVcLatencyLevel(): number | null {
+  const raw = (process.env.ELEVENLABS_VC_LATENCY || '').trim();
+  if (!raw) return null;
   const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed)) return 2;
+  if (!Number.isFinite(parsed)) return null;
   return Math.max(0, Math.min(4, parsed));
 }
 
@@ -4937,7 +4960,8 @@ async function fetchElevenLabsS2sStream(params: {
     }),
   );
   const query = new URLSearchParams({ output_format: 'ulaw_8000' });
-  if (latency > 0) {
+  // Only forward optimize_streaming_latency (deprecated in ElevenLabs docs) when explicitly overridden via env
+  if (latency !== null && latency > 0) {
     query.set('optimize_streaming_latency', String(latency));
   }
   return fetch(
@@ -6692,18 +6716,24 @@ async function startServer() {
     const carrierChoice = normalizeTelephonyProviderChoice(req.query.carrier);
     const lamlCarrier: 'twilio' | 'signalwire' =
       carrierChoice === 'signalwire' || rec?.provider === 'signalwire' ? 'signalwire' : 'twilio';
-    if (lamlCarrier === 'signalwire') {
-      const sigCheck = verifyCarrierWebhookSignature(req as AuthedWorkspaceRequest, 'signalwire', baseUrl);
-      if (!sigCheck.ok) {
-        res.status(401).type('text/xml').send('<Response><Reject/></Response>');
-        return;
-      }
+    const sigCheck = verifyCarrierWebhookSignature(req as AuthedWorkspaceRequest, lamlCarrier, baseUrl);
+    if (!sigCheck.ok) {
+      res.status(401).type('text/xml').send('<Response><Reject/></Response>');
+      return;
+    }
+    if (rec && (rec.declined || rec.status === 'completed' || rec.status === 'failed')) {
+      res.status(200).type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
+      return;
     }
     const carrierSuffix = lamlCarrier === 'signalwire' ? '?carrier=signalwire' : '';
 
     if (callSid) {
+      let shouldBroadcastActive = false;
       if (rec) {
-        if (rec.status === 'ringing') rec.status = 'active';
+        if (canAdvanceCallStatus(rec.status, 'active')) {
+          rec.status = 'active';
+          shouldBroadcastActive = true;
+        }
         rec.twimlStarted = true;
         rec.updatedAt = Date.now();
       } else {
@@ -6722,19 +6752,22 @@ async function startServer() {
           updatedAt: Date.now(),
         };
         liveCallStore.set(callSid, rec);
+        shouldBroadcastActive = true;
       }
-      void persistCallStatusToDb(callSid, 'active');
-      startCallBillingMeter(callSid);
-      broadcastCallStatus(
-        {
-          providerCallId: callSid,
-          status: 'active',
-          rawStatus: 'stream-connected',
-          provider: lamlCarrier,
-        },
-        rec?.workspaceId,
-        rec?.ownerUserId,
-      );
+      if (shouldBroadcastActive) {
+        void persistCallStatusToDb(callSid, 'active');
+        startCallBillingMeter(callSid);
+        broadcastCallStatus(
+          {
+            providerCallId: callSid,
+            status: 'active',
+            rawStatus: 'stream-connected',
+            provider: lamlCarrier,
+          },
+          rec?.workspaceId,
+          rec?.ownerUserId,
+        );
+      }
       notifyTwilioLinked(callSid);
       notifyEngineNotice(callSid, '');
     }
@@ -6762,7 +6795,7 @@ async function startServer() {
 
     const streamAttrs =
       lamlCarrier === 'signalwire'
-        ? `url="${escapeXml(`${wsBase}/api/twilio/media-stream?token=${encodeURIComponent(streamToken)}`)}" codec="PCMU@8000h"`
+        ? `url="${escapeXml(`${wsBase}/api/twilio/media-stream?token=${encodeURIComponent(streamToken)}`)}" codec="PCMU@8000h" statusCallback="${escapeXml(`${baseUrl}/api/twilio/stream-status?carrier=signalwire`)}" statusCallbackMethod="POST"`
         : `url="${escapeXml(`${wsBase}/api/twilio/media-stream?token=${encodeURIComponent(streamToken)}`)}" statusCallback="${escapeXml(`${baseUrl}/api/twilio/stream-status`)}" statusCallbackMethod="POST"`;
 
     res
@@ -6779,6 +6812,16 @@ async function startServer() {
       ...(req.body as Record<string, string>),
     };
     const { CallSid, StreamSid, StreamEvent, StreamErrorCode, StreamError } = params;
+    const baseUrl = getBaseUrl(req);
+    const rec = CallSid ? liveCallStore.get(CallSid) : undefined;
+    const carrierChoice = normalizeTelephonyProviderChoice(req.query.carrier);
+    const lamlCarrier: 'twilio' | 'signalwire' =
+      carrierChoice === 'signalwire' || rec?.provider === 'signalwire' ? 'signalwire' : 'twilio';
+    const sigCheck = verifyCarrierWebhookSignature(req as AuthedWorkspaceRequest, lamlCarrier, baseUrl);
+    if (!sigCheck.ok) {
+      res.status(401).type('text/xml').send('<Response></Response>');
+      return;
+    }
     if (StreamEvent === 'stream-error' || StreamErrorCode || StreamError) {
       console.warn(
         `[Twilio Stream] event=${StreamEvent || 'unknown'} call=${CallSid || ''} code=${StreamErrorCode || ''} error=${StreamError || ''}`,
@@ -6810,11 +6853,20 @@ async function startServer() {
     const carrierChoice = normalizeTelephonyProviderChoice(req.query.carrier);
     const lamlCarrier: 'twilio' | 'signalwire' =
       carrierChoice === 'signalwire' || existing?.provider === 'signalwire' ? 'signalwire' : 'twilio';
+    const sigCheck = verifyCarrierWebhookSignature(req as AuthedWorkspaceRequest, lamlCarrier, baseUrl);
+    if (!sigCheck.ok) {
+      res.status(401).type('text/xml').send('<Response><Reject/></Response>');
+      return;
+    }
+    if (existing && (existing.declined || existing.status === 'completed' || existing.status === 'failed')) {
+      res.status(200).type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
+      return;
+    }
     const carrierSuffix = lamlCarrier === 'signalwire' ? '?carrier=signalwire' : '';
 
     if (callSid) {
       if (existing) {
-        if (existing.status === 'ringing') existing.status = 'active';
+        if (canAdvanceCallStatus(existing.status, 'active')) existing.status = 'active';
         existing.twimlStarted = true;
         existing.updatedAt = Date.now();
       } else {
@@ -6877,7 +6929,6 @@ async function startServer() {
   app.all('/api/twilio/call-loop/:callSid', (req, res) => {
     const callSid = req.params.callSid;
     const rec = liveCallStore.get(callSid);
-    if (rec) rec.twimlStarted = true;
     const carrierChoice = normalizeTelephonyProviderChoice(req.query.carrier);
     const lamlCarrier: 'twilio' | 'signalwire' =
       carrierChoice === 'signalwire' || rec?.provider === 'signalwire' ? 'signalwire' : 'twilio';
@@ -6887,11 +6938,17 @@ async function startServer() {
     ).toLowerCase();
     const isTerminalCarrierStatus = ['completed', 'canceled', 'failed', 'busy', 'no-answer'].includes(rawCallStatus);
     const baseUrl = getBaseUrl(req);
+    const sigCheck = verifyCarrierWebhookSignature(req as AuthedWorkspaceRequest, lamlCarrier, baseUrl);
+    if (!sigCheck.ok) {
+      res.status(401).type('text/xml').send('<Response><Reject/></Response>');
+      return;
+    }
     if (rec?.declined || rec?.status === 'completed' || rec?.status === 'failed' || isTerminalCarrierStatus) {
       clearPendingRetry(rec);
       res.status(200).type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
       return;
     }
+    if (rec) rec.twimlStarted = true;
     notifyTwilioLinked(callSid);
     const streamUrl = escapeXml(`${baseUrl}/api/twilio/stream-twiml/${encodeURIComponent(callSid)}${carrierSuffix}`);
     const pendingDtmf = consumePendingDtmf(rec);
@@ -6922,14 +6979,23 @@ async function startServer() {
   app.all('/api/twilio/dtmf', (req, res) => {
     const callSid = String((req.body as Record<string, string>)?.CallSid || req.query.CallSid || '');
     const rec = callSid ? liveCallStore.get(callSid) : undefined;
-    if (rec) rec.twimlStarted = true;
     const carrierChoice = normalizeTelephonyProviderChoice(req.query.carrier);
     const lamlCarrier: 'twilio' | 'signalwire' =
       carrierChoice === 'signalwire' || rec?.provider === 'signalwire' ? 'signalwire' : 'twilio';
     const carrierSuffix = lamlCarrier === 'signalwire' ? '?carrier=signalwire' : '';
+    const baseUrl = getBaseUrl(req);
+    const sigCheck = verifyCarrierWebhookSignature(req as AuthedWorkspaceRequest, lamlCarrier, baseUrl);
+    if (!sigCheck.ok) {
+      res.status(401).type('text/xml').send('<Response><Reject/></Response>');
+      return;
+    }
+    if (rec?.declined || rec?.status === 'completed' || rec?.status === 'failed') {
+      res.status(200).type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
+      return;
+    }
+    if (rec) rec.twimlStarted = true;
     const rawDigits = String((req.body as Record<string, string>)?.digits || req.query.digits || '');
     const cleanDigits = sanitizeDtmfDigits(rawDigits);
-    const baseUrl = getBaseUrl(req);
     const streamRedirect = callSid
       ? `<Redirect method="POST">${escapeXml(`${baseUrl}/api/twilio/stream-twiml/${encodeURIComponent(callSid)}${carrierSuffix}`)}</Redirect>`
       : '<Pause length="30"/>';
@@ -6952,6 +7018,11 @@ async function startServer() {
     ).toLowerCase();
     const isTerminalCarrierStatus = ['completed', 'canceled', 'failed', 'busy', 'no-answer'].includes(rawCallStatus);
     const baseUrl = getBaseUrl(req);
+    const sigCheck = verifyCarrierWebhookSignature(req as AuthedWorkspaceRequest, lamlCarrier, baseUrl);
+    if (!sigCheck.ok) {
+      res.status(401).type('text/xml').send('<Response><Reject/></Response>');
+      return;
+    }
     if (rec?.declined || rec?.status === 'completed' || rec?.status === 'failed' || isTerminalCarrierStatus) {
       res
         .status(200)
@@ -6965,6 +7036,29 @@ async function startServer() {
         .type('text/xml')
         .send(
           `<?xml version="1.0" encoding="UTF-8"?><Response><Redirect method="POST">${escapeXml(`${baseUrl}/api/twilio/stream-twiml/${encodeURIComponent(callSid)}${carrierSuffix}`)}</Redirect></Response>`,
+        );
+      return;
+    }
+    const rawTimeoutSec = Number.parseInt(process.env.INBOUND_RING_TIMEOUT_SEC || '45', 10);
+    const ringTimeoutMs = Math.max(15, Math.min(120, Number.isFinite(rawTimeoutSec) ? rawTimeoutSec : 45)) * 1000;
+    const waitStartedAt = rec?.initiatedAt || rec?.updatedAt || Date.now();
+    if (rec && Date.now() - waitStartedAt >= ringTimeoutMs) {
+      clearPendingRetry(rec);
+      rec.status = 'completed';
+      rec.lastRawStatus = 'no-answer';
+      rec.updatedAt = Date.now();
+      void finalizeCallBilling(callSid, 0);
+      void persistCallStatusToDb(callSid, 'completed', 0);
+      broadcastCallStatus(
+        { providerCallId: callSid, status: 'completed', rawStatus: 'no-answer', provider: lamlCarrier },
+        rec.workspaceId,
+        rec.ownerUserId,
+      );
+      res
+        .status(200)
+        .type('text/xml')
+        .send(
+          '<?xml version="1.0" encoding="UTF-8"?><Response><Say>Sorry, no one is available to take your call right now.</Say><Hangup/></Response>',
         );
       return;
     }
@@ -8211,6 +8305,7 @@ async function startServer() {
                 ? 'active'
                 : cached?.status || 'ringing';
           if (cached) {
+            const prevUpdatedAt = cached.updatedAt;
             cached.notFoundPollCount = 0;
             cached.status = mapped;
             if (state) cached.lastRawStatus = state;
@@ -8219,7 +8314,7 @@ async function startServer() {
               mapped === 'active' &&
               cached.pendingOpeningAudioUrl &&
               !twilioLiveStreams.get(providerCallId)?.bidirectional &&
-              Date.now() - cached.updatedAt >= 900
+              Date.now() - prevUpdatedAt >= 900
             ) {
               const openingUrl = cached.pendingOpeningAudioUrl;
               cached.pendingOpeningAudioUrl = undefined;
@@ -8430,6 +8525,14 @@ async function startServer() {
           res.status(403).json({ error: 'This incoming call does not belong to your account.' });
           return;
         }
+        if (rec.declined || rec.status === 'completed' || rec.status === 'failed') {
+          res.status(410).json({ error: 'Incoming call already ended or was declined.' });
+          return;
+        }
+        if (rec.status === 'active') {
+          res.json({ ok: true, status: 'active', logId: rec.callLogId || '' });
+          return;
+        }
 
         const isPstnInbound = rec.provider !== 'local-preview';
         if (isPstnInbound && isSupabaseServerConfigured() && req.workspace?.id && req.user?.uid) {
@@ -8610,7 +8713,11 @@ async function startServer() {
       try {
         const providerCallId = req.params.providerCallId;
         const rec = liveCallStore.get(providerCallId);
-        if (!rec || rec.workspaceId !== req.workspace!.id || rec.ownerUserId !== req.user!.uid) {
+        if (!rec) {
+          res.status(410).json({ error: 'Incoming call expired or was already handled.' });
+          return;
+        }
+        if (rec.workspaceId !== req.workspace!.id || rec.ownerUserId !== req.user!.uid) {
           res.status(403).json({ error: 'This incoming call does not belong to your account.' });
           return;
         }
@@ -8691,49 +8798,57 @@ async function startServer() {
           }
         }
         const rec = liveCallStore.get(providerCallId);
+        let shouldBroadcastCompleted = false;
         if (rec) {
           clearPendingRetry(rec);
-          rec.status = 'completed';
-          rec.updatedAt = Date.now();
+          if (canAdvanceCallStatus(rec.status, 'completed')) {
+            rec.status = 'completed';
+            rec.updatedAt = Date.now();
+            shouldBroadcastCompleted = true;
+          }
         }
         if (providerCallId && providerCallId !== 'local') {
           await finalizeCallBilling(providerCallId);
           void persistCallStatusToDb(providerCallId, 'completed');
         }
-      const activeStream = twilioLiveStreams.get(providerCallId);
-      if (activeStream) {
-        twilioLiveStreams.delete(providerCallId);
-        try {
-          activeStream.ws.close();
-        } catch {
-          // ignore
-        }
-      }
-      if (providerCallId && providerCallId !== 'local') {
-        const laml = getLamlCallConfig(providerCallId);
-        if ((rec?.provider === 'twilio' || rec?.provider === 'signalwire' || providerCallId.startsWith('CA')) && laml) {
-          await fetch(
-            `${laml.accountsBaseUrl}/Calls/${encodeURIComponent(providerCallId)}.json`,
-            {
+        closeTrackedMediaStream(providerCallId);
+        if (providerCallId && providerCallId !== 'local') {
+          const laml = getLamlCallConfig(providerCallId);
+          if ((rec?.provider === 'twilio' || rec?.provider === 'signalwire' || providerCallId.startsWith('CA')) && laml) {
+            await fetch(
+              `${laml.accountsBaseUrl}/Calls/${encodeURIComponent(providerCallId)}.json`,
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: laml.authHeader,
+                  'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: new URLSearchParams({ Status: 'completed' }),
+              },
+            ).catch(() => {});
+          } else if ((rec?.provider === 'telnyx' || (!rec && !laml)) && process.env.TELNYX_API_KEY) {
+            await fetch(`https://api.telnyx.com/v2/calls/${encodeURIComponent(providerCallId)}/actions/hangup`, {
               method: 'POST',
               headers: {
-                Authorization: laml.authHeader,
-                'Content-Type': 'application/x-www-form-urlencoded',
+                Authorization: `Bearer ${process.env.TELNYX_API_KEY}`,
+                'Content-Type': 'application/json',
               },
-              body: new URLSearchParams({ Status: 'completed' }),
-            },
-          ).catch(() => {});
-        } else if ((rec?.provider === 'telnyx' || (!rec && !laml)) && process.env.TELNYX_API_KEY) {
-          await fetch(`https://api.telnyx.com/v2/calls/${encodeURIComponent(providerCallId)}/actions/hangup`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${process.env.TELNYX_API_KEY}`,
-              'Content-Type': 'application/json',
-            },
-          }).catch(() => {});
+            }).catch(() => {});
+          }
+          if (shouldBroadcastCompleted) {
+            broadcastCallStatus(
+              {
+                providerCallId,
+                status: 'completed',
+                rawStatus: 'hangup',
+                provider: rec?.provider || 'local-preview',
+              },
+              rec?.workspaceId || req.workspace?.id,
+              rec?.ownerUserId || req.user?.uid,
+            );
+          }
         }
-      }
-      res.json({ ok: true });
+        res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Hangup failed.' });
     }
@@ -10616,9 +10731,10 @@ async function startServer() {
   );
 
   app.post('/api/webhooks/telnyx/sms', async (req, res) => {
-    const secret = process.env.WEBHOOK_SECRET;
-    if (secret && !safeCompareSecret(req.headers['x-webhook-secret'], secret)) {
-      res.status(401).json({ error: 'Invalid webhook secret.' });
+    const sigCheck = verifyTelnyxWebhookSignature(req as AuthedWorkspaceRequest);
+    if (!sigCheck.ok) {
+      console.warn(`[Telnyx SMS Webhook] Rejected (${sigCheck.reason || 'Unauthorized'})`);
+      res.status(401).json({ error: sigCheck.reason || 'Unauthorized' });
       return;
     }
     const payload = req.body as {
@@ -10629,16 +10745,25 @@ async function startServer() {
           from?: { phone_number?: string };
           to?: Array<{ phone_number?: string }>;
           text?: string;
+          media?: Array<{ url?: string; content_type?: string }>;
         };
       };
     };
     const msg = payload?.data?.payload;
-    if (payload?.data?.event_type === 'message.received' && msg?.from?.phone_number && msg?.text) {
+    const mediaCount = Array.isArray(msg?.media) ? msg.media.length : 0;
+    const rawText = (msg?.text || '').trim();
+    const resolvedBody =
+      rawText ||
+      (mediaCount > 0
+        ? `[MMS: ${mediaCount} attachment${mediaCount === 1 ? '' : 's'}]`
+        : '');
+    if (payload?.data?.event_type === 'message.received' && msg?.from?.phone_number && resolvedBody) {
       const toPhone = msg.to?.[0]?.phone_number || '';
+      const safeBody = resolvedBody.slice(0, 1600);
       const routed = await persistInboundSmsToDb({
         fromPhone: msg.from.phone_number,
         toPhone,
-        body: msg.text.slice(0, 1600),
+        body: safeBody,
         provider: 'telnyx',
         providerMessageId: msg.id || '',
       });
@@ -10647,7 +10772,7 @@ async function startServer() {
           id: crypto.randomBytes(8).toString('hex'),
           fromPhone: msg.from.phone_number,
           toPhone,
-          body: msg.text.slice(0, 1600),
+          body: safeBody,
           provider: 'telnyx',
           providerMessageId: msg.id || '',
           receivedAt: new Date().toISOString(),
@@ -10675,12 +10800,20 @@ async function startServer() {
       ...(req.query as Record<string, string>),
       ...(req.body as Record<string, string>),
     };
-    const { From, To, Body, MessageSid } = params;
-    if (From && Body) {
+    const { From, To, Body, MessageSid, NumMedia } = params;
+    const mediaCount = Math.max(0, Number.parseInt(String(NumMedia || '0'), 10) || 0);
+    const rawBody = String(Body || '').trim();
+    const resolvedBody =
+      rawBody ||
+      (mediaCount > 0
+        ? `[MMS: ${mediaCount} attachment${mediaCount === 1 ? '' : 's'}]`
+        : '');
+    if (From && resolvedBody) {
+      const safeBody = resolvedBody.slice(0, 1600);
       const routed = await persistInboundSmsToDb({
         fromPhone: From,
         toPhone: To || '',
-        body: Body.slice(0, 1600),
+        body: safeBody,
         provider: 'twilio',
         providerMessageId: MessageSid || '',
       });
@@ -10689,7 +10822,7 @@ async function startServer() {
           id: crypto.randomBytes(8).toString('hex'),
           fromPhone: From,
           toPhone: To || '',
-          body: Body.slice(0, 1600),
+          body: safeBody,
           provider: 'twilio',
           providerMessageId: MessageSid || '',
           receivedAt: new Date().toISOString(),
@@ -10703,9 +10836,10 @@ async function startServer() {
   });
 
   app.post('/api/webhooks/telnyx/call', async (req, res) => {
-    const secret = process.env.WEBHOOK_SECRET;
-    if (secret && !safeCompareSecret(req.headers['x-webhook-secret'], secret)) {
-      res.status(401).json({ error: 'Invalid webhook secret.' });
+    const sigCheck = verifyTelnyxWebhookSignature(req as AuthedWorkspaceRequest);
+    if (!sigCheck.ok) {
+      console.warn(`[Telnyx Call Webhook] Rejected (${sigCheck.reason || 'Unauthorized'})`);
+      res.status(401).json({ error: sigCheck.reason || 'Unauthorized' });
       return;
     }
     const payload = req.body as {
@@ -10854,7 +10988,8 @@ async function startServer() {
         const terminalStatus: 'completed' | 'failed' = isFailureCause ? 'failed' : 'completed';
         console.info(`[Telnyx Hangup] call=${callId} cause=${hangupCause} sip=${sipCause} source=${hangupSource}`);
         const rec = liveCallStore.get(callId);
-        if (rec) {
+        const shouldApply = !rec || canAdvanceCallStatus(rec.status, terminalStatus);
+        if (rec && shouldApply) {
           clearPendingRetry(rec);
           rec.status = terminalStatus;
           rec.lastRawStatus = rawHangupDetail;
@@ -10863,18 +10998,21 @@ async function startServer() {
           }
           rec.updatedAt = Date.now();
         }
+        closeTrackedMediaStream(callId);
         void finalizeCallBilling(callId);
-        void persistCallStatusToDb(callId, terminalStatus);
-        broadcastCallStatus(
-          {
-            providerCallId: callId,
-            status: terminalStatus,
-            rawStatus: rawHangupDetail,
-            provider: 'telnyx',
-          },
-          rec?.workspaceId,
-          rec?.ownerUserId,
-        );
+        if (shouldApply) {
+          void persistCallStatusToDb(callId, terminalStatus);
+          broadcastCallStatus(
+            {
+              providerCallId: callId,
+              status: terminalStatus,
+              rawStatus: rawHangupDetail,
+              provider: 'telnyx',
+            },
+            rec?.workspaceId,
+            rec?.ownerUserId,
+          );
+        }
       }
     }
     res.status(200).json({ received: true });
@@ -10899,32 +11037,48 @@ async function startServer() {
     const { CallSid, From, To } = params;
     if (CallSid) {
       pruneLiveCalls();
-      const owner = await findNumberOwnerByPhone(To || '');
-      liveCallStore.set(CallSid, {
-        status: 'ringing',
-        provider: 'twilio',
-        direction: 'inbound',
-        fromPhone: From || 'Unknown caller',
-        toPhone: To || '',
-        workspaceId: owner.workspaceId,
-        ownerUserId: owner.ownerUserId,
-        pendingClipIds: [],
-        initiatedAt: Date.now(),
-        notFoundPollCount: 0,
-        updatedAt: Date.now(),
-      });
-      broadcastIncomingCall(
-        {
-          id: CallSid,
-          providerCallId: CallSid,
+      const existing = liveCallStore.get(CallSid);
+      const owner = await findNumberOwnerByPhone(To || existing?.toPhone || '');
+      const resolvedWorkspaceId = owner.workspaceId || existing?.workspaceId;
+      const resolvedOwnerUserId = owner.ownerUserId || existing?.ownerUserId;
+      if (!existing) {
+        liveCallStore.set(CallSid, {
+          status: 'ringing',
+          provider: 'twilio',
+          direction: 'inbound',
           fromPhone: From || 'Unknown caller',
           toPhone: To || '',
-          provider: 'twilio',
-          receivedAt: new Date().toISOString(),
-        },
-        owner.workspaceId,
-        owner.ownerUserId,
-      );
+          workspaceId: resolvedWorkspaceId,
+          ownerUserId: resolvedOwnerUserId,
+          pendingClipIds: [],
+          initiatedAt: Date.now(),
+          notFoundPollCount: 0,
+          updatedAt: Date.now(),
+        });
+      } else {
+        existing.provider = 'twilio';
+        existing.direction = 'inbound';
+        if (From && !existing.fromPhone) existing.fromPhone = From;
+        if (To && !existing.toPhone) existing.toPhone = To;
+        if (!existing.workspaceId && resolvedWorkspaceId) existing.workspaceId = resolvedWorkspaceId;
+        if (!existing.ownerUserId && resolvedOwnerUserId) existing.ownerUserId = resolvedOwnerUserId;
+        existing.updatedAt = Date.now();
+      }
+      const current = liveCallStore.get(CallSid);
+      if (current && current.status === 'ringing' && !current.declined) {
+        broadcastIncomingCall(
+          {
+            id: CallSid,
+            providerCallId: CallSid,
+            fromPhone: From || current.fromPhone || 'Unknown caller',
+            toPhone: To || current.toPhone || '',
+            provider: 'twilio',
+            receivedAt: new Date().toISOString(),
+          },
+          resolvedWorkspaceId,
+          resolvedOwnerUserId,
+        );
+      }
       res
         .status(200)
         .type('text/xml')
@@ -10975,28 +11129,34 @@ async function startServer() {
         console.info(`[Twilio Status] call=${CallSid} status=${raw} dur=${CallDuration || '0'} sip=${SipResponseCode || ''} err=${ErrorCode || ''} msg=${ErrorMessage || HangupCause || ''}`);
       }
       const rec = liveCallStore.get(CallSid);
+      const shouldApply = !rec || canAdvanceCallStatus(rec.status, mapped);
       if (rec) {
         rec.notFoundPollCount = 0;
         if (mapped === 'completed' || mapped === 'failed') {
           clearPendingRetry(rec);
         }
-        rec.status = mapped;
-        rec.lastRawStatus = detail || raw;
+        if (shouldApply) {
+          rec.status = mapped;
+          rec.lastRawStatus = detail || raw;
+        }
         if (ErrorCode || ErrorMessage || SipResponseCode || HangupCause) {
           rec.lastFailureDetail = detail;
         }
         rec.updatedAt = Date.now();
       }
       const parsedDur = CallDuration ? Number(CallDuration) : undefined;
-      if (mapped === 'active') {
+      if (mapped === 'active' && shouldApply) {
         startCallBillingMeter(CallSid);
       } else if (mapped === 'completed' || mapped === 'failed') {
+        closeTrackedMediaStream(CallSid);
         void finalizeCallBilling(CallSid, Number.isFinite(parsedDur) ? parsedDur : undefined);
       }
-      void persistCallStatusToDb(CallSid, mapped, Number.isFinite(parsedDur) ? parsedDur : undefined);
-      broadcastCallStatus({ providerCallId: CallSid, status: mapped, rawStatus: detail || raw, provider: 'twilio' }, rec?.workspaceId, rec?.ownerUserId);
+      if (shouldApply) {
+        void persistCallStatusToDb(CallSid, mapped, Number.isFinite(parsedDur) ? parsedDur : undefined);
+        broadcastCallStatus({ providerCallId: CallSid, status: mapped, rawStatus: detail || raw, provider: 'twilio' }, rec?.workspaceId, rec?.ownerUserId);
+      }
     }
-    res.status(200).send('<Response></Response>');
+    res.status(200).type('text/xml').send('<Response></Response>');
   });
 
   app.all('/api/webhooks/signalwire/sms', async (req, res) => {
@@ -11013,13 +11173,19 @@ async function startServer() {
     };
     const fromPhone = toE164Phone(params.From || params.from_number || params.from || '') || params.From || params.from_number || '';
     const toPhone = toE164Phone(params.To || params.to_number || params.to || '') || params.To || params.to_number || '';
-    const bodyText = String(params.Body ?? params.body ?? '').trim();
+    const mediaCount = Math.max(0, Number.parseInt(String(params.NumMedia || '0'), 10) || 0);
+    const bodyText =
+      String(params.Body ?? params.body ?? '').trim() ||
+      (mediaCount > 0
+        ? `[MMS: ${mediaCount} attachment${mediaCount === 1 ? '' : 's'}]`
+        : '');
     const messageSid = String(params.MessageSid || params.SmsSid || params.id || '');
     if (fromPhone && bodyText) {
+      const safeBody = bodyText.slice(0, 1600);
       const routed = await persistInboundSmsToDb({
         fromPhone,
         toPhone,
-        body: bodyText.slice(0, 1600),
+        body: safeBody,
         provider: 'signalwire',
         providerMessageId: messageSid,
       });
@@ -11031,7 +11197,7 @@ async function startServer() {
           id: crypto.randomBytes(8).toString('hex'),
           fromPhone,
           toPhone,
-          body: bodyText.slice(0, 1600),
+          body: safeBody,
           provider: 'signalwire',
           providerMessageId: messageSid,
           receivedAt: new Date().toISOString(),
@@ -11153,28 +11319,34 @@ async function startServer() {
         console.info(`[SignalWire Status] call=${CallSid} status=${raw} dur=${CallDuration || '0'} sip=${SipResponseCode || ''} err=${ErrorCode || ''} msg=${ErrorMessage || HangupCause || ''}`);
       }
       const rec = liveCallStore.get(CallSid);
+      const shouldApply = !rec || canAdvanceCallStatus(rec.status, mapped);
       if (rec) {
         rec.notFoundPollCount = 0;
         if (mapped === 'completed' || mapped === 'failed') {
           clearPendingRetry(rec);
         }
-        rec.status = mapped;
-        rec.lastRawStatus = detail || raw;
+        if (shouldApply) {
+          rec.status = mapped;
+          rec.lastRawStatus = detail || raw;
+        }
         if (ErrorCode || ErrorMessage || SipResponseCode || HangupCause) {
           rec.lastFailureDetail = detail;
         }
         rec.updatedAt = Date.now();
       }
       const parsedDur = CallDuration ? Number(CallDuration) : undefined;
-      if (mapped === 'active') {
+      if (mapped === 'active' && shouldApply) {
         startCallBillingMeter(CallSid);
       } else if (mapped === 'completed' || mapped === 'failed') {
+        closeTrackedMediaStream(CallSid);
         void finalizeCallBilling(CallSid, Number.isFinite(parsedDur) ? parsedDur : undefined);
       }
-      void persistCallStatusToDb(CallSid, mapped, Number.isFinite(parsedDur) ? parsedDur : undefined);
-      broadcastCallStatus({ providerCallId: CallSid, status: mapped, rawStatus: detail || raw, provider: 'signalwire' }, rec?.workspaceId, rec?.ownerUserId);
+      if (shouldApply) {
+        void persistCallStatusToDb(CallSid, mapped, Number.isFinite(parsedDur) ? parsedDur : undefined);
+        broadcastCallStatus({ providerCallId: CallSid, status: mapped, rawStatus: detail || raw, provider: 'signalwire' }, rec?.workspaceId, rec?.ownerUserId);
+      }
     }
-    res.status(200).send('<Response></Response>');
+    res.status(200).type('text/xml').send('<Response></Response>');
   });
 
   app.post('/api/ai/draft', requireAuth, async (req, res) => {
@@ -11449,9 +11621,19 @@ export class ErrorOverlay {}
               return;
             }
             if (currentCallControlId) {
+              const rec = liveCallStore.get(currentCallControlId);
+              if (rec && (rec.declined || rec.status === 'completed' || rec.status === 'failed')) {
+                ws.close(1000, 'Call already ended');
+                return;
+              }
               const prevStream = twilioLiveStreams.get(currentCallControlId);
               if (prevStream && prevStream.ws !== ws) {
                 prevStream.pacer.stop();
+                try {
+                  prevStream.ws.close();
+                } catch {
+                  // ignore
+                }
               }
               const pacer = new TwilioStreamPacer(ws, currentStreamId, 'telnyx');
               twilioLiveStreams.set(currentCallControlId, {
@@ -11461,23 +11643,28 @@ export class ErrorOverlay {}
                 pacer,
                 bidirectional: true,
               });
-              const rec = liveCallStore.get(currentCallControlId);
+              let shouldBroadcastActive = !rec;
               if (rec) {
-                rec.status = 'active';
+                if (canAdvanceCallStatus(rec.status, 'active')) {
+                  rec.status = 'active';
+                  shouldBroadcastActive = true;
+                }
                 rec.twimlStarted = true;
                 rec.pendingOpeningAudioUrl = undefined;
                 rec.updatedAt = Date.now();
               }
-              broadcastCallStatus(
-                {
-                  providerCallId: currentCallControlId,
-                  status: 'active',
-                  rawStatus: 'media-stream-started',
-                  provider: 'telnyx',
-                },
-                rec?.workspaceId,
-                rec?.ownerUserId,
-              );
+              if (shouldBroadcastActive) {
+                broadcastCallStatus(
+                  {
+                    providerCallId: currentCallControlId,
+                    status: 'active',
+                    rawStatus: 'media-stream-started',
+                    provider: 'telnyx',
+                  },
+                  rec?.workspaceId,
+                  rec?.ownerUserId,
+                );
+              }
               notifyTwilioLinked(currentCallControlId);
               notifyEngineNotice(currentCallControlId, '');
 
@@ -11696,9 +11883,19 @@ export class ErrorOverlay {}
             const paramCarrier = msg.start.customParameters?.carrier;
 
             if (currentCallSid) {
+              const rec = liveCallStore.get(currentCallSid);
+              if (rec && (rec.declined || rec.status === 'completed' || rec.status === 'failed')) {
+                ws.close(1000, 'Call already ended');
+                return;
+              }
               const prevTwilioStream = twilioLiveStreams.get(currentCallSid);
               if (prevTwilioStream && prevTwilioStream.ws !== ws) {
                 prevTwilioStream.pacer.stop();
+                try {
+                  prevTwilioStream.ws.close();
+                } catch {
+                  // ignore
+                }
               }
               const pacer = new TwilioStreamPacer(ws, currentStreamSid);
               twilioLiveStreams.set(currentCallSid, {
@@ -11709,9 +11906,10 @@ export class ErrorOverlay {}
                 openingClipId,
                 bidirectional,
               });
-              const rec = liveCallStore.get(currentCallSid);
               if (rec) {
-                rec.status = 'active';
+                if (canAdvanceCallStatus(rec.status, 'active')) {
+                  rec.status = 'active';
+                }
                 rec.twimlStarted = true;
                 rec.updatedAt = Date.now();
               }
@@ -12666,17 +12864,21 @@ export class ErrorOverlay {}
 
       const splitCompletedClause = (
         input: string,
+        sentenceOnly = false,
       ): { clause: string; remainder: string } | null => {
         const trimmed = input.trim();
-        if (trimmed.length < 18) return null;
+        if (trimmed.length < (sentenceOnly ? 24 : 18)) return null;
         // Do not split right after a standalone leading laugh so "[laughter] wait a second" speaks in one breath
-        const sentenceMatch = /^(.{14,}?[.!?])\s+(.+)$/.exec(trimmed);
+        const sentenceMatch = sentenceOnly
+          ? /^(.{20,}?[.!?])\s+(\S.*)$/.exec(trimmed)
+          : /^(.{14,}?[.!?])\s+(.+)$/.exec(trimmed);
         if (sentenceMatch && !/^\[laughter\][.!?]?$/i.test(sentenceMatch[1].trim())) {
           return {
             clause: sentenceMatch[1].trim(),
             remainder: sentenceMatch[2].trim(),
           };
         }
+        if (sentenceOnly) return null;
         // Split continuous unpunctuated speech at natural comma/semicolon clauses early (~68 chars) for faster streaming TTFB
         if (trimmed.length >= 68) {
           const commaMatch = /^(.{36,}?[,;:])\s+(.+)$/.exec(trimmed);
@@ -12750,7 +12952,7 @@ export class ErrorOverlay {}
           query.set('utterance_end_ms', '1200');
           query.set('vad_events', 'true');
           query.set('punctuate', 'true');
-          query.set('filler_words', 'true');
+          query.set('filler_words', 'false');
         }
         if (mipOptOut) {
           query.set('mip_opt_out', 'true');
@@ -12980,8 +13182,13 @@ export class ErrorOverlay {}
                   sessionObj.dgFlushTimer = null;
                 }
                 let displayText = combinedTurnText;
-                if (displayText && !sessionObj.dgFinalizePending && !sessionObj.dgFinalWaitTimer) {
-                  const split = splitCompletedClause(displayText);
+                if (
+                  displayText &&
+                  !sessionObj.dgFinalizePending &&
+                  !sessionObj.dgFinalWaitTimer
+                ) {
+                  // Only split Flux on completed sentences mid-turn so tentative unpunctuated clauses can still be revised
+                  const split = splitCompletedClause(displayText, true);
                   if (split && split.clause) {
                     const clauseNorm = normalizeTranscriptWords(split.clause);
                     if (clauseNorm) {
@@ -13106,13 +13313,13 @@ export class ErrorOverlay {}
               const shouldFlushNow = Boolean(
                 (!isLaughOnly && (msg.speech_final || msg.from_finalize)) ||
                   (isLaughOnly && msg.from_finalize) ||
-                  buf.length >= 115,
+                  buf.length >= 220,
               );
               if (shouldFlushNow) {
                 flushDeepgramBuffer(false);
               } else {
                 if (sessionObj.dgFlushTimer) clearTimeout(sessionObj.dgFlushTimer);
-                const flushWaitMs = isLaughOnly ? 780 : /[.!?]$/.test(buf) ? 110 : 340;
+                const flushWaitMs = isLaughOnly ? 780 : /[.!?]$/.test(buf) ? 140 : 550;
                 sessionObj.dgFlushTimer = setTimeout(() => {
                   flushDeepgramBuffer(false);
                 }, flushWaitMs);
