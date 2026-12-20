@@ -85,6 +85,7 @@ export function VoiceStudioPanel({
   const [recordingSample, setRecordingSample] = useState(false);
   const [recordSec, setRecordSec] = useState(0);
   const [uploadingSample, setUploadingSample] = useState(false);
+  const [uploadStage, setUploadStage] = useState<'extracting' | 'cloning' | 'refreshing' | ''>('');
 
   const [synthesizing, setSynthesizing] = useState(false);
   const [switchingVoiceId, setSwitchingVoiceId] = useState('');
@@ -145,6 +146,9 @@ export function VoiceStudioPanel({
       return;
     }
     setUploadingSample(true);
+    setUploadStage('cloning');
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 65_000);
     try {
       const base64 = await blobToBase64(blob);
       const token = await getToken();
@@ -163,6 +167,7 @@ export function VoiceStudioPanel({
           baseVoiceName,
           stylePrompt: stylePrompt.trim(),
         }),
+        signal: controller.signal,
       });
       const data = await readJsonResponse<{
         voice?: ClonedVoice;
@@ -178,7 +183,11 @@ export function VoiceStudioPanel({
         throw new Error(data.error || 'Could not clone voice sample.');
       }
 
-      await onRefreshWorkspace();
+      setUploadStage('refreshing');
+      await Promise.race([
+        onRefreshWorkspace(),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 15_000)),
+      ]);
       const chargedLabel =
         typeof data.chargedCents === 'number' && data.chargedCents > 0
           ? ` (${formatClonePriceUsd(data.chargedCents)} deducted from balance)`
@@ -191,8 +200,16 @@ export function VoiceStudioPanel({
         );
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not clone voice sample.');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setErrorMsg(
+          'Voice cloning timed out before the server responded. Please try a shorter 10–25 second MP3/WAV clip and check that your Fish Audio or Cartesia key is active.',
+        );
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Could not clone voice sample.');
+      }
     } finally {
+      window.clearTimeout(timeoutId);
+      setUploadStage('');
       setUploadingSample(false);
     }
   };
@@ -268,15 +285,19 @@ export function VoiceStudioPanel({
       file.size > 9 * 1024 * 1024;
     if (isVideoOrExtended) {
       setUploadingSample(true);
+      setUploadStage('extracting');
       try {
         const extractedWav = await extractAudioAsWavBlob(file, {
           targetSampleRate: 24000,
           maxDurationSec: 60,
+          timeoutMs: 15_000,
         });
+        setUploadStage('');
         setUploadingSample(false);
         await uploadSampleBlob(extractedWav, file.name.replace(/\.[^.]+$/, '') + '.wav');
         return;
       } catch {
+        setUploadStage('');
         setUploadingSample(false);
         // Fall back to direct server-side ffmpeg conversion when file fits within upload limit
         if (file.size > 9 * 1024 * 1024) {
@@ -544,7 +565,11 @@ export function VoiceStudioPanel({
                   {recordingSample
                     ? `Stop & Clone (${recordSec}s)`
                     : uploadingSample
-                      ? 'Cloning Voice...'
+                      ? uploadStage === 'extracting'
+                        ? 'Extracting Audio...'
+                        : uploadStage === 'refreshing'
+                          ? 'Activating Voice...'
+                          : 'Cloning Voice...'
                       : nextCloneIsPaid
                         ? `Record & Clone (${extraClonePriceLabel})`
                         : 'Record & Clone'}

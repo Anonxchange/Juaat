@@ -1283,15 +1283,37 @@ export function registerSupabaseDataRoutes(
         }
 
         const voiceUuid = crypto.randomUUID();
+        const withTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+          new Promise<T>((resolve, reject) => {
+            const timer = setTimeout(
+              () => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s.`)),
+              ms,
+            );
+            promise.then(
+              (val) => {
+                clearTimeout(timer);
+                resolve(val);
+              },
+              (err) => {
+                clearTimeout(timer);
+                reject(err);
+              },
+            );
+          });
+
         let sampleStoragePath = '';
         try {
-          sampleStoragePath = await uploadPrivateVoiceFile({
-            userId: req.user!.uid,
-            voiceId: voiceUuid,
-            kind: 'sample',
-            buffer: audioBuffer,
-            mimeType: safeMime,
-          });
+          sampleStoragePath = await withTimeout(
+            uploadPrivateVoiceFile({
+              userId: req.user!.uid,
+              voiceId: voiceUuid,
+              kind: 'sample',
+              buffer: audioBuffer,
+              mimeType: safeMime,
+            }),
+            20_000,
+            'Uploading voice audio to storage',
+          );
         } catch (uploadErr) {
           if (debitedCents > 0) {
             await refundUserWallet({
@@ -1304,32 +1326,6 @@ export function registerSupabaseDataRoutes(
             });
           }
           throw uploadErr;
-        }
-
-        let transcript = '';
-        let resolvedStylePrompt = (body.stylePrompt || '').trim().slice(0, 900);
-        let resolvedBaseVoiceName = baseVoiceName;
-        try {
-          const analysis = await deps.analyzeVoiceSampleWithGemini(safeMime, transcribeBase64);
-          transcript = analysis.transcript.slice(0, 1800);
-          if (!resolvedStylePrompt && analysis.stylePrompt) {
-            resolvedStylePrompt = analysis.stylePrompt.slice(0, 900);
-          }
-          if (!body.baseVoiceName && analysis.analyzed && analysis.baseVoiceName) {
-            resolvedBaseVoiceName = analysis.baseVoiceName;
-          }
-        } catch {
-          try {
-            transcript = (await deps.transcribeAudioWithFallback(safeMime, transcribeBase64)).slice(
-              0,
-              1800,
-            );
-          } catch {
-            // optional transcript preview
-          }
-        }
-        if (!resolvedStylePrompt) {
-          resolvedStylePrompt = 'Natural zero-shot cloned voice';
         }
 
         const uploadFileName = `sample.${extFromMimeType(safeMime)}`;
@@ -1345,7 +1341,6 @@ export function registerSupabaseDataRoutes(
             safeMime,
             uploadFileName,
             voiceName,
-            transcript,
           });
         } catch (cloneErr) {
           await deletePrivateVoiceFiles([sampleStoragePath]).catch(() => {});
@@ -1366,6 +1361,28 @@ export function registerSupabaseDataRoutes(
                 : 'Could not register voice sample with the active voice cloning provider.',
           });
           return;
+        }
+
+        let transcript = '';
+        let resolvedStylePrompt = (body.stylePrompt || '').trim().slice(0, 900);
+        let resolvedBaseVoiceName = baseVoiceName;
+        // Only run Gemini timbre analysis when falling back to preset voice matching so real Fish/Cartesia clones finish quickly
+        if (!registered.cloned) {
+          try {
+            const analysis = await deps.analyzeVoiceSampleWithGemini(safeMime, transcribeBase64);
+            transcript = analysis.transcript.slice(0, 1800);
+            if (!resolvedStylePrompt && analysis.stylePrompt) {
+              resolvedStylePrompt = analysis.stylePrompt.slice(0, 900);
+            }
+            if (!body.baseVoiceName && analysis.analyzed && analysis.baseVoiceName) {
+              resolvedBaseVoiceName = analysis.baseVoiceName;
+            }
+          } catch {
+            // optional analysis fallback
+          }
+        }
+        if (!resolvedStylePrompt) {
+          resolvedStylePrompt = 'Natural zero-shot cloned voice';
         }
 
         const nowIso = new Date().toISOString();

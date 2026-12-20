@@ -203,12 +203,29 @@ export function isSupportedVoiceFile(file: File): boolean {
   return SUPPORTED_VOICE_EXT_RE.test(file.name || '');
 }
 
+function raceTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function extractAudioAsWavBlob(
   file: Blob,
-  options?: { targetSampleRate?: number; maxDurationSec?: number },
+  options?: { targetSampleRate?: number; maxDurationSec?: number; timeoutMs?: number },
 ): Promise<Blob> {
   const targetSampleRate = options?.targetSampleRate ?? 24000;
   const maxDurationSec = options?.maxDurationSec ?? 60;
+  const timeoutMs = options?.timeoutMs ?? 15_000;
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -217,8 +234,16 @@ export async function extractAudioAsWavBlob(
   }
   const decodeCtx = new AudioCtx();
   try {
-    const arrayBuffer = await file.arrayBuffer();
-    const decoded = await decodeCtx.decodeAudioData(arrayBuffer.slice(0));
+    const arrayBuffer = await raceTimeout(
+      file.arrayBuffer(),
+      timeoutMs,
+      'Reading this file took too long.',
+    );
+    const decoded = await raceTimeout(
+      decodeCtx.decodeAudioData(arrayBuffer.slice(0)),
+      timeoutMs,
+      'Browser audio decoding timed out for this file format.',
+    );
     if (!decoded || decoded.numberOfChannels === 0 || decoded.duration < 0.5) {
       throw new Error('This file does not contain enough readable audio.');
     }
@@ -230,7 +255,11 @@ export async function extractAudioAsWavBlob(
     source.buffer = decoded;
     source.connect(offline.destination);
     source.start(0, 0, durationSec);
-    const rendered = await offline.startRendering();
+    const rendered = await raceTimeout(
+      offline.startRendering(),
+      timeoutMs,
+      'Audio resampling timed out for this file.',
+    );
 
     const mono = rendered.getChannelData(0);
     const pcmBytes = new Uint8Array(mono.length * 2);

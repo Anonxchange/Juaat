@@ -6188,6 +6188,22 @@ async function startServer() {
     }
   });
 
+  function withAsyncTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s.`)), ms);
+      promise.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
+  }
+
   async function analyzeVoiceSampleWithGemini(
     safeMime: string,
     effectiveBase64: string,
@@ -6207,15 +6223,19 @@ async function startServer() {
     }
 
     try {
-      const transcribeResp = await ttsAi.models.generateContent({
-        model: 'gemini-3.5-transcribe',
-        contents: {
-          parts: [
-            { inlineData: { mimeType: safeMime, data: effectiveBase64 } },
-            { text: 'Transcribe this voice sample word for word.' },
-          ],
-        },
-      });
+      const transcribeResp = await withAsyncTimeout(
+        ttsAi.models.generateContent({
+          model: 'gemini-3.5-transcribe',
+          contents: {
+            parts: [
+              { inlineData: { mimeType: safeMime, data: effectiveBase64 } },
+              { text: 'Transcribe this voice sample word for word.' },
+            ],
+          },
+        }),
+        10_000,
+        'Voice sample transcription',
+      );
       transcript = (transcribeResp.text || '').trim().slice(0, 1800);
     } catch (err) {
       console.warn(
@@ -6225,7 +6245,7 @@ async function startServer() {
     }
 
     try {
-      const analysisResp = await withGeminiRetry(() =>
+      const analysisResp = await withAsyncTimeout(
         ai.models.generateContent({
           model: 'gemini-4-hydrogen',
           contents: {
@@ -6237,6 +6257,7 @@ async function startServer() {
             ],
           },
           config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
@@ -6249,6 +6270,8 @@ async function startServer() {
             },
           },
         }),
+        12_000,
+        'Voice sample analysis',
       );
       const parsed = JSON.parse((analysisResp.text || '{}').trim()) as {
         transcript?: string;
@@ -6347,6 +6370,7 @@ async function startServer() {
               Authorization: `Bearer ${stripWrappingQuotes(process.env.FISH_AUDIO_API_KEY!)}`,
             },
             body: form,
+            signal: AbortSignal.timeout(30_000),
           });
           if (!cloneResp.ok) {
             const errMsg = await cloneResp.text();
@@ -6374,6 +6398,7 @@ async function startServer() {
               'Cartesia-Version': '2024-11-13',
             },
             body: form,
+            signal: AbortSignal.timeout(30_000),
           });
           if (!cloneResp.ok) {
             const errMsg = await cloneResp.text();
@@ -6397,7 +6422,11 @@ async function startServer() {
         const form = new FormData();
         form.append('name', voiceName);
         form.append('audio', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
-        const cloneResp = await fetch(targetUrl, { method: 'POST', body: form });
+        const cloneResp = await fetch(targetUrl, {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(30_000),
+        });
         if (!cloneResp.ok) {
           const errMsg = await cloneResp.text();
           throw new Error(`Self-hosted TTS cloning error: ${errMsg}`);

@@ -41,6 +41,7 @@ export function blobToBase64(blob: Blob): Promise<string> {
       resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
     };
     reader.onerror = () => reject(new Error('Could not read audio file.'));
+    reader.onabort = () => reject(new Error('Reading audio file was cancelled.'));
     reader.readAsDataURL(blob);
   });
 }
