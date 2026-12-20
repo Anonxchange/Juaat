@@ -768,7 +768,7 @@ export function DialerPanel({
       ...(targetId && targetId !== 'default' ? { deviceId: { ideal: targetId } } : {}),
       channelCount: { ideal: 1 },
       echoCancellation: true,
-      noiseSuppression: false,
+      noiseSuppression: !rawConsonants,
       autoGainControl: !rawConsonants,
     };
   };
@@ -856,38 +856,13 @@ export function DialerPanel({
     const bus = outputBusRef.current;
     if (!ctx || ctx.state === 'closed' || !bus) return;
 
-    if (typeof ctx.setSinkId === 'function') {
-      if (outputRoutedViaElementRef.current) {
-        try {
-          if (mediaSinkDestRef.current) bus.disconnect(mediaSinkDestRef.current);
-        } catch {
-          // ignore
-        }
-        try {
-          bus.connect(ctx.destination);
-        } catch {
-          // ignore
-        }
-        outputRoutedViaElementRef.current = false;
-      }
-      try {
-        await ctx.setSinkId(desiredSink === 'default' ? '' : desiredSink);
-      } catch {
-        // ignore if device disconnected or OS locked sink
-      }
-      return;
-    }
-
-    // Fallback: route AudioContext -> MediaStreamAudioDestinationNode -> <audio>.setSinkId when ctx.setSinkId is unavailable
+    // Always route Web Audio through MediaStreamAudioDestinationNode -> <audio> when supported
+    // so Chromium's native Acoustic Echo Cancellation (AEC) gets a real reference signal of the caller's voice
+    // instead of bypassing AEC via AudioContext.destination.
     const bridgeAudio = sinkAudioRef.current as (HTMLAudioElement & {
       setSinkId?: (id: string) => Promise<void>;
     }) | null;
-    if (
-      desiredSink !== 'default' &&
-      bridgeAudio &&
-      typeof bridgeAudio.setSinkId === 'function' &&
-      typeof ctx.createMediaStreamDestination === 'function'
-    ) {
+    if (bridgeAudio && typeof ctx.createMediaStreamDestination === 'function') {
       try {
         if (!mediaSinkDestRef.current) {
           mediaSinkDestRef.current = ctx.createMediaStreamDestination();
@@ -901,9 +876,18 @@ export function DialerPanel({
           bus.connect(mediaSinkDestRef.current);
           outputRoutedViaElementRef.current = true;
         }
-        bridgeAudio.srcObject = mediaSinkDestRef.current.stream;
-        await bridgeAudio.setSinkId(desiredSink);
+        if (bridgeAudio.srcObject !== mediaSinkDestRef.current.stream) {
+          bridgeAudio.srcObject = mediaSinkDestRef.current.stream;
+        }
+        if (typeof bridgeAudio.setSinkId === 'function') {
+          try {
+            await bridgeAudio.setSinkId(desiredSink === 'default' ? '' : desiredSink);
+          } catch {
+            // ignore if device disconnected or OS locked sink
+          }
+        }
         await bridgeAudio.play();
+        return;
       } catch {
         if (outputRoutedViaElementRef.current) {
           try {
@@ -919,18 +903,14 @@ export function DialerPanel({
           outputRoutedViaElementRef.current = false;
         }
       }
-    } else if (outputRoutedViaElementRef.current) {
+    }
+
+    if (typeof ctx.setSinkId === 'function') {
       try {
-        if (mediaSinkDestRef.current) bus.disconnect(mediaSinkDestRef.current);
+        await ctx.setSinkId(desiredSink === 'default' ? '' : desiredSink);
       } catch {
-        // ignore
+        // ignore if device disconnected or OS locked sink
       }
-      try {
-        bus.connect(ctx.destination);
-      } catch {
-        // ignore
-      }
-      outputRoutedViaElementRef.current = false;
     }
   };
 
@@ -1042,7 +1022,9 @@ export function DialerPanel({
       routeMode === 'loudspeaker' ? 1.0 : routeMode === 'headset' ? 0.85 : 0.65;
     const ctx = playbackCtxRef.current;
     if (ctx && ctx.state !== 'closed') {
-      const targetCallerGain = speakerMutedRef.current ? 0 : vol * callerMultiplier;
+      const pttSpeakerDuck =
+        micControlModeRef.current === 'ptt' && pttHeldRef.current && !headsetModeRef.current ? 0.28 : 1;
+      const targetCallerGain = speakerMutedRef.current ? 0 : vol * callerMultiplier * pttSpeakerDuck;
       if (callerGainRef.current) {
         callerGainRef.current.gain.setTargetAtTime(targetCallerGain, ctx.currentTime, 0.015);
       }
@@ -1124,6 +1106,9 @@ export function DialerPanel({
 
     setMicControlMode(nextMode);
     micControlModeRef.current = nextMode;
+    if (wsOpen) {
+      liveWsRef.current!.send(JSON.stringify({ type: 'config', micControlMode: nextMode }));
+    }
     setPttHeld(false);
     pttHeldRef.current = false;
     setMicSpeechDetected(false);
@@ -1405,6 +1390,7 @@ export function DialerPanel({
         outputBus.gain.setValueAtTime(1, ctx.currentTime);
         outputBus.connect(ctx.destination);
         outputBusRef.current = outputBus;
+        void applyPlaybackSink(true);
       }
       if (!callerGainRef.current || !callerCompressorRef.current) {
         const cGain = ctx.createGain();
@@ -1952,6 +1938,7 @@ export function DialerPanel({
           baseVoiceName: workspaceRef.current?.baseVoiceName || 'Charon',
           mode: callMode,
           sttLanguage: sttLanguageRef.current,
+          micControlMode: micControlModeRef.current,
         });
         const ws = new WebSocket(`${proto}//${window.location.host}/api/calls/live-ws?${params.toString()}`);
         liveWsRef.current = ws;
@@ -1975,6 +1962,7 @@ export function DialerPanel({
                 callMode === 'pstn' && !headsetModeRef.current && echoGuardEnabledRef.current,
               s2sNoiseIsolation: s2sNoiseIsolationRef.current,
               sttLanguage: sttLanguageRef.current,
+              micControlMode: micControlModeRef.current,
               keyterms: collectSttKeyterms(),
             }),
           );
@@ -2905,7 +2893,7 @@ export function DialerPanel({
         if (isPttMode) {
           if (isPttActive) {
             updateMicLevelMeter(rms);
-            session.pttTailUntil = now + 180;
+            session.pttTailUntil = now + 60;
             if (!session.wasPttHeld) {
               session.wasPttHeld = true;
               session.speechDetected = true;

@@ -2664,6 +2664,7 @@ interface BrowserLiveSession {
   dgFinalWaitTimer: ReturnType<typeof setTimeout> | null;
   dgKeyterms: string[];
   dgLanguage: string;
+  dgPttMode: boolean;
   cartesiaBridge: CartesiaLiveBridge | null;
   elevenLabsBridge: ElevenLabsLiveBridge | null;
   deepgramAuraBridge: DeepgramAuraLiveBridge | null;
@@ -12379,6 +12380,7 @@ export class ErrorOverlay {}
           (reqUrl.searchParams.get('sttLanguage') || process.env.DEEPGRAM_LANGUAGE || 'en-US')
             .trim()
             .slice(0, 16) || 'en-US',
+        dgPttMode: reqUrl.searchParams.get('micControlMode') === 'ptt',
         cartesiaBridge:
           process.env.CARTESIA_API_KEY ? createCartesiaLiveBridge() : null,
         elevenLabsBridge:
@@ -13114,9 +13116,12 @@ export class ErrorOverlay {}
           }
           query.set('encoding', 'linear16');
           query.set('sample_rate', '16000');
-          query.set('eot_threshold', '0.7');
-          query.set('eager_eot_threshold', '0.5');
-          query.set('eot_timeout_ms', '2800');
+          // Deepgram's official Push-to-Talk mode uses eot_threshold=1.0 so Flux only closes on ForceEndTurn
+          query.set('eot_threshold', sessionObj.dgPttMode ? '1.0' : '0.7');
+          if (!sessionObj.dgPttMode) {
+            query.set('eager_eot_threshold', '0.5');
+            query.set('eot_timeout_ms', '2800');
+          }
         } else {
           query.set('model', activeTier);
           query.set('language', activeTier === 'nova-3' ? sttLang : isMulti ? 'multi' : sttLang);
@@ -14126,6 +14131,7 @@ export class ErrorOverlay {}
             pcm16Base64?: string;
             wavBase64?: string;
             text?: string;
+            micControlMode?: 'auto' | 'ptt';
           };
 
           if (msg.type === 'mic_activity') {
@@ -14141,6 +14147,10 @@ export class ErrorOverlay {}
             sessionObj.dgFinalBuffer = '';
             sessionObj.latestInterimText = '';
             sessionObj.dgPendingPcmQueue = [];
+            dgOutBuf = Buffer.alloc(0);
+            sessionObj.dgFluxTurnActive = false;
+            sessionObj.dgTurnConsumedNorm = '';
+            sessionObj.dgTurnLastTranscript = '';
             sessionObj.dgFinalizePending = false;
             sessionObj.dgAudioSinceFlush = false;
             sessionObj.pendingTextBuffer = '';
@@ -14192,6 +14202,14 @@ export class ErrorOverlay {}
                 sttLangChanged = true;
               }
             }
+            let pttModeChanged = false;
+            if (msg.micControlMode === 'ptt' || msg.micControlMode === 'auto') {
+              const nextPtt = msg.micControlMode === 'ptt';
+              if (nextPtt !== sessionObj.dgPttMode) {
+                sessionObj.dgPttMode = nextPtt;
+                pttModeChanged = true;
+              }
+            }
             let keytermsChanged = false;
             if (Array.isArray(msg.keyterms)) {
               const seenTerms = new Set<string>();
@@ -14234,6 +14252,7 @@ export class ErrorOverlay {}
             }
             if (
               (sttLangChanged ||
+                pttModeChanged ||
                 (keytermsChanged &&
                   sessionObj.dgTier !== 'flux' &&
                   sessionObj.dgWs?.readyState === WebSocket.OPEN)) &&
