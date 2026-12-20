@@ -329,10 +329,18 @@ export function DialerPanel({
   });
   const [sttProvider, setSttProvider] = useState<'deepgram' | 'assemblyai'>(() => {
     try {
+      const migratedKey = 'relaytone_stt_provider_default_aai_v1';
       const saved = window.localStorage.getItem(STT_PROVIDER_STORAGE_KEY);
-      return saved === 'assemblyai' ? 'assemblyai' : 'deepgram';
+      if (!window.localStorage.getItem(migratedKey)) {
+        window.localStorage.setItem(migratedKey, '1');
+        if (!saved || saved === 'deepgram') {
+          window.localStorage.setItem(STT_PROVIDER_STORAGE_KEY, 'assemblyai');
+          return 'assemblyai';
+        }
+      }
+      return saved === 'deepgram' ? 'deepgram' : 'assemblyai';
     } catch {
-      return 'deepgram';
+      return 'assemblyai';
     }
   });
   const [customKeytermsText, setCustomKeytermsText] = useState<string>(() => {
@@ -2223,6 +2231,16 @@ export function DialerPanel({
                     prev.startsWith('Voice Changer v2 was unavailable') ? '' : prev,
                   );
                 }
+              } else if (
+                !msg.aborted &&
+                (msg.provider === 'gemini-voice-design' || msg.provider === 'deepgram-aura') &&
+                workspaceRef.current?.voiceId &&
+                workspaceRef.current?.voiceProvider &&
+                workspaceRef.current.voiceProvider !== 'gemini-voice-design'
+              ) {
+                setEngineNotice(
+                  `Cloned voice (${workspaceRef.current.voiceName || workspaceRef.current.voiceProvider}) was not used for that phrase; spoke with default voice (${msg.provider}) instead.`,
+                );
               }
               if (!msg.aborted && msg.text) {
                 setLastSpokenText(msg.text);

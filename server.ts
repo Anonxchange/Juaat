@@ -12407,9 +12407,9 @@ export class ErrorOverlay {}
           )
             .trim()
             .toLowerCase();
-          if (requested === 'assemblyai') return 'assemblyai';
           if (requested === 'deepgram') return 'deepgram';
-          return !getDeepgramApiKey() && getAssemblyAiApiKey() ? 'assemblyai' : 'deepgram';
+          if (requested === 'assemblyai') return 'assemblyai';
+          return getAssemblyAiApiKey() ? 'assemblyai' : 'deepgram';
         })(),
         aaiWs: null,
         aaiConnecting: false,
@@ -12671,6 +12671,15 @@ export class ErrorOverlay {}
           sessionObj.activeTtsAbort = abortCtrl;
           const synthStartedAt = Date.now();
           try {
+            const hasConfiguredCloneProvider =
+              Boolean(sessionObj.voiceId) &&
+              ((sessionObj.voiceProvider === 'fish-audio' && Boolean(process.env.FISH_AUDIO_API_KEY)) ||
+                (sessionObj.voiceProvider === 'cartesia' && Boolean(process.env.CARTESIA_API_KEY)) ||
+                (sessionObj.voiceProvider === 'elevenlabs' && Boolean(process.env.ELEVENLABS_API_KEY)) ||
+                (sessionObj.voiceProvider === 'self-hosted' && Boolean(process.env.SELF_HOSTED_TTS_URL)));
+            if (!hasConfiguredCloneProvider) {
+              await syncActiveClonedVoiceFromDb();
+            }
             const result = await streamTextToCallAndBrowser({
               text: phrase,
               voiceProvider: sessionObj.voiceProvider,
@@ -13952,6 +13961,55 @@ export class ErrorOverlay {}
         closeGeminiLiveStt(clearPendingAudio);
       };
 
+      const syncActiveClonedVoiceFromDb = async () => {
+        if (!isSupabaseServerConfigured()) return;
+        try {
+          const admin = getSupabaseAdmin();
+          const [walletRes, voicesRes] = await Promise.all([
+            admin
+              .from('user_wallets')
+              .select('active_voice_doc_id')
+              .eq('workspace_id', workspace.id)
+              .eq('user_id', user.uid)
+              .maybeSingle(),
+            admin
+              .from('cloned_voices')
+              .select('*')
+              .eq('workspace_id', workspace.id)
+              .eq('owner_id', user.uid)
+              .order('created_at', { ascending: false }),
+          ]);
+          const list = (voicesRes.data || []) as Array<Record<string, unknown>>;
+          if (list.length === 0) return;
+
+          const currentTarget = (sessionObj.voiceId || '').trim();
+          const walletActiveId = String(walletRes.data?.active_voice_doc_id || '').trim();
+          const wsActiveId = String(workspace.active_voice_doc_id || '').trim();
+
+          const matched =
+            (currentTarget
+              ? list.find((v) => v.id === currentTarget || v.voice_id === currentTarget)
+              : undefined) ||
+            (walletActiveId ? list.find((v) => v.id === walletActiveId) : undefined) ||
+            (wsActiveId ? list.find((v) => v.id === wsActiveId) : undefined) ||
+            list[0];
+
+          if (!matched) return;
+          const nextProvider = String(matched.voice_provider || '').trim();
+          const nextVoiceId = String(matched.voice_id || matched.id || '').trim();
+          if (nextProvider) sessionObj.voiceProvider = nextProvider;
+          if (nextVoiceId) sessionObj.voiceId = nextVoiceId;
+          if (!sessionObj.stylePrompt && matched.style_prompt) {
+            sessionObj.stylePrompt = String(matched.style_prompt);
+          }
+          if (matched.base_voice_name) {
+            sessionObj.baseVoiceName = String(matched.base_voice_name);
+          }
+        } catch (err) {
+          console.warn('syncActiveClonedVoiceFromDb warning:', err instanceof Error ? err.message : err);
+        }
+      };
+
       const resolveVerifiedVoiceForSession = async (): Promise<{
         ok: boolean;
         reason?: string;
@@ -14292,12 +14350,16 @@ export class ErrorOverlay {}
         });
       };
 
+      await syncActiveClonedVoiceFromDb();
+
       safeSend({
         type: 'ready',
         engine: sessionObj.engine,
         deepgramConfigured: Boolean(getDeepgramApiKey()),
         assemblyaiConfigured: Boolean(getAssemblyAiApiKey()),
         sttProvider: sessionObj.sttProvider,
+        voiceProvider: sessionObj.voiceProvider,
+        voiceId: sessionObj.voiceId,
         speechToSpeechAvailable: Boolean(process.env.ELEVENLABS_API_KEY),
         rvcConfigured: getRvcConfig().configured,
         seedVcConfigured: getRvcConfig().configured,
@@ -14555,11 +14617,22 @@ export class ErrorOverlay {}
           }
 
           if (msg.type === 'config') {
-            const voiceIdChanged =
-              typeof msg.voiceId === 'string' && msg.voiceId !== sessionObj.voiceId;
-            if (msg.voiceProvider) sessionObj.voiceProvider = msg.voiceProvider;
-            if (typeof msg.voiceId === 'string') sessionObj.voiceId = msg.voiceId;
-            if (typeof msg.stylePrompt === 'string') sessionObj.stylePrompt = msg.stylePrompt;
+            const incomingVoiceId = typeof msg.voiceId === 'string' ? msg.voiceId.trim() : '';
+            const incomingVoiceProvider =
+              typeof msg.voiceProvider === 'string' ? msg.voiceProvider.trim() : '';
+            const voiceIdChanged = Boolean(incomingVoiceId) && incomingVoiceId !== sessionObj.voiceId;
+            if (
+              incomingVoiceProvider &&
+              (incomingVoiceProvider !== 'gemini-voice-design' || !sessionObj.voiceId)
+            ) {
+              sessionObj.voiceProvider = incomingVoiceProvider;
+            }
+            if (incomingVoiceId) {
+              sessionObj.voiceId = incomingVoiceId;
+            }
+            if (typeof msg.stylePrompt === 'string' && msg.stylePrompt.trim()) {
+              sessionObj.stylePrompt = msg.stylePrompt;
+            }
             if (msg.baseVoiceName) sessionObj.baseVoiceName = msg.baseVoiceName;
             if (typeof msg.monitorSelf === 'boolean') sessionObj.monitorSelf = msg.monitorSelf;
             if (typeof msg.echoGuardEnabled === 'boolean') sessionObj.echoGuardEnabled = msg.echoGuardEnabled;
