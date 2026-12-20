@@ -13026,7 +13026,7 @@ export class ErrorOverlay {}
         if (
           norm &&
           norm === sessionObj.lastDeepgramSpokenNorm &&
-          Date.now() - sessionObj.lastDeepgramSpokenAt < 900
+          Date.now() - sessionObj.lastDeepgramSpokenAt < 1800
         ) {
           if (!continueTurn) {
             safeSend({ type: 'interim_transcript', text: '' });
@@ -13359,31 +13359,11 @@ export class ErrorOverlay {}
                   clearTimeout(sessionObj.dgFlushTimer);
                   sessionObj.dgFlushTimer = null;
                 }
-                let displayText = combinedTurnText;
-                if (
-                  displayText &&
-                  !sessionObj.dgFinalizePending &&
-                  !sessionObj.dgFinalWaitTimer
-                ) {
-                  // Only split Flux on completed sentences mid-turn so tentative unpunctuated clauses can still be revised
-                  const split = splitCompletedClause(displayText, true);
-                  if (split && split.clause) {
-                    const clauseNorm = normalizeTranscriptWords(split.clause);
-                    if (clauseNorm) {
-                      sessionObj.dgTurnConsumedNorm = normalizeTranscriptWords(
-                        sessionObj.dgTurnConsumedNorm
-                          ? `${sessionObj.dgTurnConsumedNorm} ${clauseNorm}`
-                          : clauseNorm,
-                      );
-                    }
-                    sessionObj.dgFinalBuffer = split.clause;
-                    flushDeepgramBuffer(true);
-                    displayText = split.remainder;
-                  }
-                }
-                sessionObj.latestInterimText = displayText;
-                sessionObj.dgTurnLastTranscript = displayText;
-                safeSend({ type: 'interim_transcript', text: displayText });
+                // Never synthesize from unstable mid-turn Flux Update hypotheses — wait for EndOfTurn
+                // so word revisions never fail prefix matching and re-speak/stammer the same sentence.
+                sessionObj.latestInterimText = combinedTurnText;
+                sessionObj.dgTurnLastTranscript = combinedTurnText;
+                safeSend({ type: 'interim_transcript', text: combinedTurnText });
                 return;
               }
 
@@ -13466,8 +13446,8 @@ export class ErrorOverlay {}
                 return;
               }
 
-              // Stream completed sentences while user keeps talking without stranding remainder text
-              const split = !msg.speech_final && !msg.from_finalize ? splitCompletedClause(buf) : null;
+              // Only split Nova finalized chunks on completed sentences (never chop mid-sentence at commas)
+              const split = !msg.speech_final && !msg.from_finalize ? splitCompletedClause(buf, true) : null;
               if (split && split.clause) {
                 sessionObj.dgFinalBuffer = split.clause;
                 flushDeepgramBuffer(true);

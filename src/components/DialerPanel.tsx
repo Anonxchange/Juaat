@@ -1449,7 +1449,7 @@ export function DialerPanel({
             previewSourcesRef.current.size === 0 &&
             (!playbackCtxRef.current || nextPreviewTimeRef.current <= playbackCtxRef.current.currentTime + 0.05)
           ) {
-            const tailUntil = Date.now() + 900;
+            const tailUntil = Date.now() + 320;
             previewDuckUntilRef.current = tailUntil;
             speakerDuckUntilRef.current = tailUntil;
           }
