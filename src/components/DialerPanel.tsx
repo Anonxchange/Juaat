@@ -130,11 +130,11 @@ type AudioRouteMode = 'normal' | 'headset' | 'loudspeaker';
 type VadEngineMode = 'initializing' | 'silero-wasm' | 'dsp-fallback';
 
 const STT_LANGUAGE_OPTIONS: Array<{ code: string; label: string }> = [
+  { code: 'multi', label: 'Multilingual Auto (Nova-3)' },
   { code: 'en-US', label: 'English (US)' },
   { code: 'en-GB', label: 'English (UK)' },
   { code: 'en-AU', label: 'English (AU)' },
   { code: 'en-IN', label: 'English (India)' },
-  { code: 'multi', label: 'Multilingual Auto' },
   { code: 'es', label: 'Spanish' },
   { code: 'fr', label: 'French' },
   { code: 'de', label: 'German' },
@@ -312,9 +312,18 @@ export function DialerPanel({
   const [conversionDelayMs, setConversionDelayMs] = useState<number | null>(null);
   const [sttLanguage, setSttLanguage] = useState<string>(() => {
     try {
-      return window.localStorage.getItem(STT_LANGUAGE_STORAGE_KEY) || 'en-US';
+      const migratedKey = 'relaytone_stt_lang_default_multi_v1';
+      const saved = window.localStorage.getItem(STT_LANGUAGE_STORAGE_KEY);
+      if (!window.localStorage.getItem(migratedKey)) {
+        window.localStorage.setItem(migratedKey, '1');
+        if (!saved || saved === 'en-US') {
+          window.localStorage.setItem(STT_LANGUAGE_STORAGE_KEY, 'multi');
+          return 'multi';
+        }
+      }
+      return saved || 'multi';
     } catch {
-      return 'en-US';
+      return 'multi';
     }
   });
   const [customKeytermsText, setCustomKeytermsText] = useState<string>(() => {

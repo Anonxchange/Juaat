@@ -12351,7 +12351,7 @@ export class ErrorOverlay {}
         dgConnecting: false,
         dgReady: false,
         dgDisabled: false,
-        dgTier: 'flux',
+        dgTier: 'nova-3',
         dgModelIndex: 0,
         dgFluxTurnActive: false,
         dgFluxTurnIndex: null,
@@ -12377,9 +12377,9 @@ export class ErrorOverlay {}
         dgFinalWaitTimer: null,
         dgKeyterms: [],
         dgLanguage:
-          (reqUrl.searchParams.get('sttLanguage') || process.env.DEEPGRAM_LANGUAGE || 'en-US')
+          (reqUrl.searchParams.get('sttLanguage') || process.env.DEEPGRAM_LANGUAGE || 'multi')
             .trim()
-            .slice(0, 16) || 'en-US',
+            .slice(0, 16) || 'multi',
         dgPttMode: reqUrl.searchParams.get('micControlMode') === 'ptt',
         cartesiaBridge:
           process.env.CARTESIA_API_KEY ? createCartesiaLiveBridge() : null,
@@ -13089,8 +13089,8 @@ export class ErrorOverlay {}
           clearTimeout(sessionObj.dgReconnectTimer);
           sessionObj.dgReconnectTimer = null;
         }
-        const tiers = ['flux', 'nova-3', 'nova-2'] as const;
-        const sttLang = sessionObj.dgLanguage || 'en-US';
+        const tiers = ['nova-3', 'flux', 'nova-2'] as const;
+        const sttLang = sessionObj.dgLanguage || 'multi';
         const baseLang = sttLang.split('-')[0].toLowerCase();
         const isEnglish = baseLang === 'en';
         const isMulti = sttLang.toLowerCase() === 'multi';
@@ -13098,12 +13098,12 @@ export class ErrorOverlay {}
           'es', 'fr', 'de', 'hi', 'ru', 'pt', 'ja', 'it', 'nl', 'tr', 'ko', 'pl', 'id', 'sv', 'vi', 'uk',
         ]);
         if (
-          sessionObj.dgModelIndex === 0 &&
+          tiers[Math.min(sessionObj.dgModelIndex, tiers.length - 1)] === 'flux' &&
           !isEnglish &&
           !isMulti &&
           !fluxSupportedNonEn.has(baseLang)
         ) {
-          sessionObj.dgModelIndex = 1;
+          sessionObj.dgModelIndex = 2;
         }
         const activeTier = tiers[Math.min(sessionObj.dgModelIndex, tiers.length - 1)];
         sessionObj.dgTier = activeTier;
@@ -13124,15 +13124,18 @@ export class ErrorOverlay {}
           }
         } else {
           query.set('model', activeTier);
-          query.set('language', activeTier === 'nova-3' ? sttLang : isMulti ? 'multi' : sttLang);
+          query.set('language', isMulti ? 'multi' : sttLang);
           query.set('encoding', 'linear16');
           query.set('sample_rate', '16000');
           query.set('channels', '1');
           query.set('interim_results', 'true');
-          query.set('smart_format', 'true');
-          query.set('numerals', 'true');
-          query.set('endpointing', '450');
-          query.set('utterance_end_ms', '1100');
+          // Keep raw verbatim words/numbers rather than rewriting casual speech or non-English phrasing
+          query.set('smart_format', 'false');
+          query.set('numerals', 'false');
+          query.set('endpointing', sessionObj.dgPttMode ? 'false' : '450');
+          if (!sessionObj.dgPttMode) {
+            query.set('utterance_end_ms', '1100');
+          }
           query.set('vad_events', 'true');
           query.set('punctuate', 'true');
           query.set('filler_words', 'false');
@@ -13439,7 +13442,15 @@ export class ErrorOverlay {}
               }
 
               if (sessionObj.dgFinalWaitTimer || sessionObj.dgFinalizePending) {
-                if (msg.from_finalize || msg.speech_final) {
+                if (msg.from_finalize || (!sessionObj.dgPttMode && msg.speech_final)) {
+                  flushDeepgramBuffer(false);
+                }
+                return;
+              }
+
+              // In Push-to-Talk mode, hold finalized Nova segments until the button is released (from_finalize)
+              if (sessionObj.dgPttMode) {
+                if (msg.from_finalize) {
                   flushDeepgramBuffer(false);
                 }
                 return;
@@ -13488,9 +13499,9 @@ export class ErrorOverlay {}
                 }, flushWaitMs);
               }
             } else if (msg.type === 'UtteranceEnd') {
-              if (sessionObj.dgFinalBuffer.trim() && !sessionObj.dgFinalizePending) {
+              if (!sessionObj.dgPttMode && sessionObj.dgFinalBuffer.trim() && !sessionObj.dgFinalizePending) {
                 flushDeepgramBuffer(false);
-              } else {
+              } else if (!sessionObj.dgPttMode) {
                 sessionObj.cartesiaBridge?.finishActiveContext();
               }
             }
@@ -14458,7 +14469,12 @@ export class ErrorOverlay {}
                 flushTwilioStreamTail(sessionObj.callSid);
                 return;
               }
-              if (finalizedReady && !hasInterim && !sessionObj.dgFluxTurnActive) {
+              if (
+                finalizedReady &&
+                !hasInterim &&
+                !sessionObj.dgFluxTurnActive &&
+                !sessionObj.dgAudioSinceFlush
+              ) {
                 flushDeepgramBuffer(false);
                 return;
               }
@@ -14532,7 +14548,7 @@ export class ErrorOverlay {}
                   flushTwilioStreamTail(sessionObj.callSid);
                   safeSend({ type: 'interim_transcript', text: '' });
                 }
-              }, 300);
+              }, sessionObj.dgTier === 'flux' ? 300 : 550);
               return;
             }
 
