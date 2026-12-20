@@ -17,6 +17,7 @@ import {
 } from './serverBranding.ts';
 import {
   deletePrivateVoiceFiles,
+  extFromMimeType,
   normalizeVoiceSampleMime,
   uploadPrivateVoiceFile,
 } from './serverVoiceVerify.ts';
@@ -238,6 +239,27 @@ export function registerSupabaseDataRoutes(
   requireAuth: RequestHandler,
   deps: {
     transcribeAudioWithFallback: (safeMime: string, audioBase64: string) => Promise<string>;
+    analyzeVoiceSampleWithGemini: (
+      safeMime: string,
+      effectiveBase64: string,
+    ) => Promise<{
+      transcript: string;
+      stylePrompt: string;
+      baseVoiceName: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+      analyzed: boolean;
+    }>;
+    registerClonedVoiceWithActiveProvider: (params: {
+      audioBuffer: Buffer<ArrayBuffer>;
+      safeMime: string;
+      uploadFileName: string;
+      voiceName: string;
+      transcript?: string;
+    }) => Promise<{
+      voiceProvider: string;
+      voiceId: string;
+      cloned: boolean;
+      warning?: string;
+    }>;
   },
 ) {
   // Public read-only portal branding resolver (used on subdomain login screens before auth).
@@ -1285,13 +1307,65 @@ export function registerSupabaseDataRoutes(
         }
 
         let transcript = '';
+        let resolvedStylePrompt = (body.stylePrompt || '').trim().slice(0, 900);
+        let resolvedBaseVoiceName = baseVoiceName;
         try {
-          transcript = (await deps.transcribeAudioWithFallback(safeMime, transcribeBase64)).slice(
-            0,
-            1800,
-          );
+          const analysis = await deps.analyzeVoiceSampleWithGemini(safeMime, transcribeBase64);
+          transcript = analysis.transcript.slice(0, 1800);
+          if (!resolvedStylePrompt && analysis.stylePrompt) {
+            resolvedStylePrompt = analysis.stylePrompt.slice(0, 900);
+          }
+          if (!body.baseVoiceName && analysis.analyzed && analysis.baseVoiceName) {
+            resolvedBaseVoiceName = analysis.baseVoiceName;
+          }
         } catch {
-          // optional transcript preview
+          try {
+            transcript = (await deps.transcribeAudioWithFallback(safeMime, transcribeBase64)).slice(
+              0,
+              1800,
+            );
+          } catch {
+            // optional transcript preview
+          }
+        }
+        if (!resolvedStylePrompt) {
+          resolvedStylePrompt = 'Natural zero-shot cloned voice';
+        }
+
+        const uploadFileName = `sample.${extFromMimeType(safeMime)}`;
+        let registered: {
+          voiceProvider: string;
+          voiceId: string;
+          cloned: boolean;
+          warning?: string;
+        };
+        try {
+          registered = await deps.registerClonedVoiceWithActiveProvider({
+            audioBuffer,
+            safeMime,
+            uploadFileName,
+            voiceName,
+            transcript,
+          });
+        } catch (cloneErr) {
+          await deletePrivateVoiceFiles([sampleStoragePath]).catch(() => {});
+          if (debitedCents > 0) {
+            await refundUserWallet({
+              workspaceId: req.workspace!.id,
+              userId: req.user!.uid,
+              amountCents: debitedCents,
+              provider: 'voice-clone',
+              description: `Refund for failed voice clone registration (${voiceName})`,
+              explicitAccessToken: req.accessToken,
+            });
+          }
+          res.status(422).json({
+            error:
+              cloneErr instanceof Error
+                ? cloneErr.message
+                : 'Could not register voice sample with the active voice cloning provider.',
+          });
+          return;
         }
 
         const nowIso = new Date().toISOString();
@@ -1302,13 +1376,11 @@ export function registerSupabaseDataRoutes(
             workspace_id: req.workspace!.id,
             owner_id: req.user!.uid,
             name: voiceName,
-            voice_provider: 'self-hosted',
-            voice_id: voiceUuid,
-            style_prompt:
-              (body.stylePrompt || '').trim().slice(0, 900) ||
-              'Natural zero-shot cloned voice',
+            voice_provider: registered.voiceProvider,
+            voice_id: registered.voiceId,
+            style_prompt: resolvedStylePrompt,
             transcript,
-            base_voice_name: baseVoiceName,
+            base_voice_name: resolvedBaseVoiceName,
             sample_storage_path: sampleStoragePath,
             verification_status: 'verified',
             consent_accepted: true,
@@ -1335,14 +1407,25 @@ export function registerSupabaseDataRoutes(
         }
 
         // Automatically activate the newly cloned voice for this user
-        await admin.rpc('set_user_active_voice', {
+        const { error: activeVoiceErr } = await admin.rpc('set_user_active_voice', {
           p_workspace_id: req.workspace!.id,
           p_voice_id: voiceUuid,
         });
+        const warnings: string[] = [];
+        if (registered.warning) warnings.push(registered.warning);
+        if (activeVoiceErr) {
+          console.error('set_user_active_voice failed after upload:', activeVoiceErr.message);
+          warnings.push(
+            `Voice was saved, but automatic activation failed (${activeVoiceErr.message}). Click "Use Voice" in Your Private Voices.`,
+          );
+        }
 
         const nextCustomCount = currentCustomCount + 1;
         res.json({
           voice: mapVoiceRow(data as Record<string, unknown>),
+          cloned: registered.cloned,
+          activated: !activeVoiceErr,
+          warning: warnings.length > 0 ? warnings.join(' ') : undefined,
           chargedCents: requiresPayment ? extraCloneCents : 0,
           chargedUsd: requiresPayment ? Number((extraCloneCents / 100).toFixed(4)) : 0,
           freeVoiceCloneLimit: freeLimit,

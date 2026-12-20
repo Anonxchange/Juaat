@@ -89,6 +89,7 @@ export function VoiceStudioPanel({
   const [synthesizing, setSynthesizing] = useState(false);
   const [switchingVoiceId, setSwitchingVoiceId] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
+  const [warningMsg, setWarningMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [imgError, setImgError] = useState(false);
 
@@ -135,6 +136,7 @@ export function VoiceStudioPanel({
 
   const uploadSampleBlob = async (blob: Blob, fileName?: string) => {
     setErrorMsg('');
+    setWarningMsg('');
     setStatusMsg('');
     if (nextCloneIsPaid && !hasEnoughBalanceForExtra) {
       setErrorMsg(
@@ -164,6 +166,9 @@ export function VoiceStudioPanel({
       });
       const data = await readJsonResponse<{
         voice?: ClonedVoice;
+        cloned?: boolean;
+        activated?: boolean;
+        warning?: string;
         chargedCents?: number;
         chargedUsd?: number;
         freeVoicesRemaining?: number;
@@ -178,9 +183,13 @@ export function VoiceStudioPanel({
         typeof data.chargedCents === 'number' && data.chargedCents > 0
           ? ` (${formatClonePriceUsd(data.chargedCents)} deducted from balance)`
           : ` (${typeof data.freeVoicesRemaining === 'number' ? data.freeVoicesRemaining : Math.max(0, freeRemaining - 1)} of ${freeCloneLimit} free clones remaining)`;
-      setStatusMsg(
-        `Cloned and activated "${data.voice.name}"${chargedLabel}. Ready to use immediately on live calls.`,
-      );
+      if (data.warning) {
+        setWarningMsg(`Saved "${data.voice.name}"${chargedLabel}. ${data.warning}`);
+      } else {
+        setStatusMsg(
+          `Cloned and activated "${data.voice.name}"${chargedLabel}. Ready to use immediately on live calls.`,
+        );
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not clone voice sample.');
     } finally {
@@ -240,6 +249,7 @@ export function VoiceStudioPanel({
   const handleFileUpload = async (file: File | undefined) => {
     if (!file) return;
     setErrorMsg('');
+    setWarningMsg('');
     setStatusMsg('');
     if (!isSupportedVoiceFile(file)) {
       setErrorMsg(
@@ -415,6 +425,13 @@ export function VoiceStudioPanel({
             </div>
           )}
 
+          {warningMsg && (
+            <div className="flex items-start gap-2.5 p-3 rounded-lg bg-amber-50 border border-amber-200 text-sm text-amber-900">
+              <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+              <span>{warningMsg}</span>
+            </div>
+          )}
+
           {errorMsg && (
             <div className="flex items-start gap-2.5 p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800">
               <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
@@ -565,7 +582,7 @@ export function VoiceStudioPanel({
 
           <div className="border-t border-slate-100 pt-4 space-y-3">
             <label className="block text-xs font-medium text-slate-600">
-              Test &amp; hear default preset voice
+              Test &amp; hear active voice
             </label>
             <div className="flex flex-col sm:flex-row gap-2">
               <input
@@ -606,6 +623,11 @@ export function VoiceStudioPanel({
               <div className="divide-y divide-slate-100 max-h-[320px] overflow-y-auto">
                 {clonedVoices.map((voice) => {
                   const isActive = workspace?.activeVoiceDocId === voice.id;
+                  const isLegacyUnregistered =
+                    voice.voiceProvider === 'self-hosted' &&
+                    providerStatus?.activeVoiceProvider !== 'self-hosted' &&
+                    !providerStatus?.seedVcConfigured;
+                  const isPresetMatched = voice.voiceProvider === 'gemini-voice-design';
 
                   return (
                     <div
@@ -616,8 +638,18 @@ export function VoiceStudioPanel({
                         <div className="flex items-center gap-2 text-sm font-medium text-slate-900">
                           <span className="truncate">{voice.name}</span>
                         </div>
-                        <div className="text-xs mt-0.5 text-emerald-700 font-medium">
-                          Ready for live calls
+                        <div
+                          className={`text-xs mt-0.5 font-medium ${
+                            isLegacyUnregistered || isPresetMatched
+                              ? 'text-amber-700'
+                              : 'text-emerald-700'
+                          }`}
+                        >
+                          {isLegacyUnregistered
+                            ? 'Not registered with voice engine — re-upload to activate'
+                            : isPresetMatched
+                              ? `Preset-matched (${voice.baseVoiceName || 'Charon'}) — add cloning key for exact voice`
+                              : `Ready for live calls (${formatVoiceEngineLabel(voice.voiceProvider)})`}
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">

@@ -6190,7 +6190,217 @@ async function startServer() {
     }
   });
 
-  registerSupabaseDataRoutes(app, requireAuth, { transcribeAudioWithFallback });
+  async function analyzeVoiceSampleWithGemini(
+    safeMime: string,
+    effectiveBase64: string,
+  ): Promise<{
+    transcript: string;
+    stylePrompt: string;
+    baseVoiceName: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+    analyzed: boolean;
+  }> {
+    let transcript = '';
+    let stylePrompt = 'Warm, natural, grounded business founder voice with measured pacing';
+    let baseVoiceName: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr' = 'Charon';
+    let analyzed = false;
+
+    if (!process.env.GEMINI_API_KEY) {
+      return { transcript, stylePrompt, baseVoiceName, analyzed };
+    }
+
+    try {
+      const transcribeResp = await ttsAi.models.generateContent({
+        model: 'gemini-3.5-transcribe',
+        contents: {
+          parts: [
+            { inlineData: { mimeType: safeMime, data: effectiveBase64 } },
+            { text: 'Transcribe this voice sample word for word.' },
+          ],
+        },
+      });
+      transcript = (transcribeResp.text || '').trim().slice(0, 1800);
+    } catch (err) {
+      console.warn(
+        'v1beta transcribe skipped, falling back to gemini-4-hydrogen:',
+        err instanceof Error ? err.message : err,
+      );
+    }
+
+    try {
+      const analysisResp = await withGeminiRetry(() =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: {
+            parts: [
+              { inlineData: { mimeType: safeMime, data: effectiveBase64 } },
+              {
+                text: 'Listen to this audio sample. Transcribe what is said word for word, analyze the speaker vocal timbre, cadence, pitch range, and energy, recommend the closest base voice from Puck, Charon, Kore, Fenrir, Zephyr, and write a concise TTS speaking style instruction.',
+              },
+            ],
+          },
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                transcript: { type: Type.STRING },
+                stylePrompt: { type: Type.STRING },
+                baseVoiceName: { type: Type.STRING },
+              },
+              required: ['stylePrompt', 'baseVoiceName'],
+            },
+          },
+        }),
+      );
+      const parsed = JSON.parse((analysisResp.text || '{}').trim()) as {
+        transcript?: string;
+        stylePrompt?: string;
+        baseVoiceName?: string;
+      };
+      if (!transcript && parsed.transcript) transcript = parsed.transcript.trim().slice(0, 1800);
+      if (parsed.stylePrompt) {
+        stylePrompt = parsed.stylePrompt.slice(0, 900);
+        analyzed = true;
+      }
+      if (
+        parsed.baseVoiceName &&
+        ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'].includes(parsed.baseVoiceName)
+      ) {
+        baseVoiceName = parsed.baseVoiceName as typeof baseVoiceName;
+        analyzed = true;
+      }
+    } catch (err) {
+      console.warn('Gemini voice sample analysis fallback:', err);
+    }
+
+    return { transcript, stylePrompt, baseVoiceName, analyzed };
+  }
+
+  async function registerClonedVoiceWithActiveProvider(params: {
+    audioBuffer: Buffer<ArrayBuffer>;
+    safeMime: string;
+    uploadFileName: string;
+    voiceName: string;
+    transcript?: string;
+  }): Promise<{
+    voiceProvider: string;
+    voiceId: string;
+    cloned: boolean;
+    warning?: string;
+  }> {
+    const { audioBuffer, safeMime, uploadFileName, voiceName, transcript } = params;
+    const status = getProviderStatus();
+    let voiceProvider = 'gemini-voice-design';
+    let voiceId = `gemini-${crypto.randomBytes(4).toString('hex')}`;
+
+    if (status.activeVoiceProvider === 'fish-audio' && process.env.FISH_AUDIO_API_KEY) {
+      const form = new FormData();
+      form.append('title', voiceName);
+      form.append('type', 'tts');
+      form.append('train_mode', 'fast');
+      form.append('visibility', 'private');
+      form.append('voices', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
+      if (transcript) form.append('texts', transcript);
+
+      const cloneResp = await fetch('https://api.fish.audio/model', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${process.env.FISH_AUDIO_API_KEY}` },
+        body: form,
+      });
+      if (!cloneResp.ok) {
+        const errMsg = await cloneResp.text();
+        throw new Error(`Fish Audio cloning error: ${errMsg}`);
+      }
+      const cloneJson = (await cloneResp.json()) as { _id?: string; id?: string };
+      const returnedId = cloneJson._id || cloneJson.id || '';
+      if (!returnedId) {
+        throw new Error('Fish Audio did not return a cloned voice ID.');
+      }
+      return { voiceProvider: 'fish-audio', voiceId: returnedId, cloned: true };
+    }
+
+    if (status.activeVoiceProvider === 'cartesia' && process.env.CARTESIA_API_KEY) {
+      const form = new FormData();
+      form.append('name', voiceName);
+      form.append('language', 'en');
+      form.append('mode', 'similarity');
+      form.append('clip', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
+
+      const cloneResp = await fetch('https://api.cartesia.ai/voices/clone', {
+        method: 'POST',
+        headers: {
+          'X-API-Key': stripWrappingQuotes(process.env.CARTESIA_API_KEY),
+          'Cartesia-Version': '2024-11-13',
+        },
+        body: form,
+      });
+      if (!cloneResp.ok) {
+        const errMsg = await cloneResp.text();
+        throw new Error(`Cartesia cloning error: ${errMsg}`);
+      }
+      const cloneJson = (await cloneResp.json()) as { id?: string };
+      if (!cloneJson.id) {
+        throw new Error('Cartesia did not return a cloned voice ID.');
+      }
+      return { voiceProvider: 'cartesia', voiceId: cloneJson.id, cloned: true };
+    }
+
+    if (status.activeVoiceProvider === 'elevenlabs' && process.env.ELEVENLABS_API_KEY) {
+      const form = new FormData();
+      form.append('name', voiceName);
+      form.append('files', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
+
+      const cloneResp = await fetch('https://api.elevenlabs.io/v1/voices/add', {
+        method: 'POST',
+        headers: { 'xi-api-key': stripWrappingQuotes(process.env.ELEVENLABS_API_KEY) },
+        body: form,
+      });
+      if (!cloneResp.ok) {
+        const errMsg = await cloneResp.text();
+        throw new Error(`ElevenLabs cloning error: ${errMsg}`);
+      }
+      const cloneJson = (await cloneResp.json()) as { voice_id?: string };
+      if (!cloneJson.voice_id) {
+        throw new Error('ElevenLabs did not return a cloned voice ID.');
+      }
+      return { voiceProvider: 'elevenlabs', voiceId: cloneJson.voice_id, cloned: true };
+    }
+
+    if (status.activeVoiceProvider === 'self-hosted' && process.env.SELF_HOSTED_TTS_URL) {
+      const urlCheck = validateOutboundWorkerUrl(process.env.SELF_HOSTED_TTS_URL, ['https:', 'http:']);
+      if (!urlCheck.ok) {
+        throw new Error(urlCheck.error || 'Self-hosted TTS URL is not allowed.');
+      }
+      const targetUrl = new URL('/clone', urlCheck.url).toString();
+      const form = new FormData();
+      form.append('name', voiceName);
+      form.append('audio', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
+      const cloneResp = await fetch(targetUrl, { method: 'POST', body: form });
+      if (!cloneResp.ok) {
+        const errMsg = await cloneResp.text();
+        throw new Error(`Self-hosted TTS cloning error: ${errMsg}`);
+      }
+      const cloneJson = (await cloneResp.json()) as { voice_id?: string };
+      if (!cloneJson.voice_id) {
+        throw new Error('Self-hosted TTS worker did not return a cloned voice ID.');
+      }
+      return { voiceProvider: 'self-hosted', voiceId: cloneJson.voice_id, cloned: true };
+    }
+
+    return {
+      voiceProvider,
+      voiceId,
+      cloned: false,
+      warning:
+        'No voice cloning engine (ElevenLabs, Cartesia, Fish Audio, or self-hosted TTS worker) is configured on this server yet, so calls will use a preset voice matched to your sample instead of your exact cloned voice.',
+    };
+  }
+
+  registerSupabaseDataRoutes(app, requireAuth, {
+    transcribeAudioWithFallback,
+    analyzeVoiceSampleWithGemini,
+    registerClonedVoiceWithActiveProvider,
+  });
 
   async function buildConfigStatusPayload(
     req: Request,
@@ -7124,158 +7334,32 @@ async function startServer() {
       const uploadFileName = `sample.${extFromMimeType(safeMime)}`;
       const safeName = typeof voiceName === 'string' && voiceName.trim() ? voiceName.trim().slice(0, 80) : 'Owner Voice';
 
-      let transcript = '';
-      let stylePrompt = 'Warm, natural, grounded business founder voice with measured pacing';
-      let baseVoiceName: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr' = 'Charon';
+      const { transcript, stylePrompt, baseVoiceName } = await analyzeVoiceSampleWithGemini(
+        safeMime,
+        effectiveBase64,
+      );
 
-      if (process.env.GEMINI_API_KEY) {
-        try {
-          const transcribeResp = await ttsAi.models.generateContent({
-            model: 'gemini-3.5-transcribe',
-            contents: {
-              parts: [
-                { inlineData: { mimeType: safeMime, data: effectiveBase64 } },
-                { text: 'Transcribe this voice sample word for word.' },
-              ],
-            },
-          });
-          transcript = (transcribeResp.text || '').trim().slice(0, 1800);
-        } catch (err) {
-          console.warn('v1beta transcribe skipped, falling back to gemini-4-hydrogen:', err instanceof Error ? err.message : err);
-        }
-
-        try {
-          const analysisResp = await withGeminiRetry(() =>
-            ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
-              contents: {
-                parts: [
-                  { inlineData: { mimeType: safeMime, data: effectiveBase64 } },
-                  {
-                    text: 'Listen to this audio sample. Transcribe what is said word for word, analyze the speaker vocal timbre, cadence, pitch range, and energy, recommend the closest base voice from Puck, Charon, Kore, Fenrir, Zephyr, and write a concise TTS speaking style instruction.',
-                  },
-                ],
-              },
-              config: {
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    transcript: { type: Type.STRING },
-                    stylePrompt: { type: Type.STRING },
-                    baseVoiceName: { type: Type.STRING },
-                  },
-                  required: ['stylePrompt', 'baseVoiceName'],
-                },
-              },
-            }),
-          );
-          const parsed = JSON.parse((analysisResp.text || '{}').trim()) as {
-            transcript?: string;
-            stylePrompt?: string;
-            baseVoiceName?: string;
-          };
-          if (!transcript && parsed.transcript) transcript = parsed.transcript.trim().slice(0, 1800);
-          if (parsed.stylePrompt) stylePrompt = parsed.stylePrompt.slice(0, 900);
-          if (parsed.baseVoiceName && ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'].includes(parsed.baseVoiceName)) {
-            baseVoiceName = parsed.baseVoiceName as typeof baseVoiceName;
-          }
-        } catch (err) {
-          console.warn('Gemini voice sample analysis fallback:', err);
-        }
-      }
-
-      const status = getProviderStatus();
-      let voiceProvider = 'gemini-voice-design';
-      let voiceId = `gemini-${crypto.randomBytes(4).toString('hex')}`;
-
-      if (status.activeVoiceProvider === 'fish-audio' && process.env.FISH_AUDIO_API_KEY) {
-        const form = new FormData();
-        form.append('title', safeName);
-        form.append('type', 'tts');
-        form.append('train_mode', 'fast');
-        form.append('visibility', 'private');
-        form.append('voices', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
-        if (transcript) form.append('texts', transcript);
-
-        const cloneResp = await fetch('https://api.fish.audio/model', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${process.env.FISH_AUDIO_API_KEY}` },
-          body: form,
+      let registered;
+      try {
+        registered = await registerClonedVoiceWithActiveProvider({
+          audioBuffer,
+          safeMime,
+          uploadFileName,
+          voiceName: safeName,
+          transcript,
         });
-        if (!cloneResp.ok) {
-          const errMsg = await cloneResp.text();
-          res.status(422).json({ error: `Fish Audio cloning error: ${errMsg}` });
-          return;
-        }
-        const cloneJson = (await cloneResp.json()) as { _id?: string; id?: string };
-        voiceId = cloneJson._id || cloneJson.id || voiceId;
-        voiceProvider = 'fish-audio';
-      } else if (status.activeVoiceProvider === 'cartesia' && process.env.CARTESIA_API_KEY) {
-        const form = new FormData();
-        form.append('name', safeName);
-        form.append('language', 'en');
-        form.append('mode', 'similarity');
-        form.append('clip', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
-
-        const cloneResp = await fetch('https://api.cartesia.ai/voices/clone', {
-          method: 'POST',
-          headers: {
-            'X-API-Key': process.env.CARTESIA_API_KEY,
-            'Cartesia-Version': '2024-11-13',
-          },
-          body: form,
+      } catch (cloneErr) {
+        res.status(422).json({
+          error: cloneErr instanceof Error ? cloneErr.message : 'Voice cloning failed.',
         });
-        if (!cloneResp.ok) {
-          const errMsg = await cloneResp.text();
-          res.status(422).json({ error: `Cartesia cloning error: ${errMsg}` });
-          return;
-        }
-        const cloneJson = (await cloneResp.json()) as { id?: string };
-        voiceId = cloneJson.id || voiceId;
-        voiceProvider = 'cartesia';
-      } else if (status.activeVoiceProvider === 'elevenlabs' && process.env.ELEVENLABS_API_KEY) {
-        const form = new FormData();
-        form.append('name', safeName);
-        form.append('files', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
-
-        const cloneResp = await fetch('https://api.elevenlabs.io/v1/voices/add', {
-          method: 'POST',
-          headers: { 'xi-api-key': process.env.ELEVENLABS_API_KEY },
-          body: form,
-        });
-        if (!cloneResp.ok) {
-          const errMsg = await cloneResp.text();
-          res.status(422).json({ error: `ElevenLabs cloning error: ${errMsg}` });
-          return;
-        }
-        const cloneJson = (await cloneResp.json()) as { voice_id?: string };
-        voiceId = cloneJson.voice_id || voiceId;
-        voiceProvider = 'elevenlabs';
-      } else if (status.activeVoiceProvider === 'self-hosted' && process.env.SELF_HOSTED_TTS_URL) {
-        const urlCheck = validateOutboundWorkerUrl(process.env.SELF_HOSTED_TTS_URL, ['https:', 'http:']);
-        if (!urlCheck.ok) {
-          res.status(400).json({ error: urlCheck.error || 'Self-hosted TTS URL is not allowed.' });
-          return;
-        }
-        const targetUrl = new URL('/clone', urlCheck.url).toString();
-        const form = new FormData();
-        form.append('name', safeName);
-        form.append('audio', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
-        const cloneResp = await fetch(targetUrl, { method: 'POST', body: form });
-        if (!cloneResp.ok) {
-          const errMsg = await cloneResp.text();
-          res.status(422).json({ error: `Self-hosted TTS cloning error: ${errMsg}` });
-          return;
-        }
-        const cloneJson = (await cloneResp.json()) as { voice_id?: string };
-        voiceId = cloneJson.voice_id || voiceId;
-        voiceProvider = 'self-hosted';
+        return;
       }
 
       res.json({
-        voiceProvider,
-        voiceId,
+        voiceProvider: registered.voiceProvider,
+        voiceId: registered.voiceId,
+        cloned: registered.cloned,
+        warning: registered.warning,
         voiceName: safeName,
         stylePrompt,
         baseVoiceName,
