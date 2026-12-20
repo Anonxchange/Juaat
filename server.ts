@@ -2378,7 +2378,7 @@ async function transcribeAudioWithFallback(safeMime: string, audioBase64: string
             parts: [{ inlineData: { mimeType: safeMime, data: audioBase64 } }, { text: prompt }],
           },
         }),
-      dgKey ? 0 : 2,
+      0,
     );
     return sanitizeTranscriptPhrase((resp.text || '').trim().slice(0, 1500));
   } catch (err) {
@@ -2406,7 +2406,7 @@ async function transcribeAudioWithFallback(safeMime: string, audioBase64: string
               ? { config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } }
               : {}),
           }),
-        dgKey ? 0 : 2,
+        0,
       );
       return sanitizeTranscriptPhrase((resp.text || '').trim().slice(0, 1500));
     } catch (err) {
@@ -2747,8 +2747,8 @@ function isLikelyEchoOrDuplicateSpeech(
 
   for (let i = recent.length - 1; i >= 0; i--) {
     const entry = recent[i];
-    const inActivePlaybackEchoWindow = ttsInFlight || now <= entry.playbackEndAt + 1100;
-    const inRecentCommitWindow = now <= entry.playbackEndAt + 1900 && now - entry.spokenAt <= 3200;
+    const inActivePlaybackEchoWindow = ttsInFlight || now <= entry.playbackEndAt + 750;
+    const inRecentCommitWindow = now <= entry.playbackEndAt + 1200 && now - entry.spokenAt <= 2000;
     if (!inActivePlaybackEchoWindow && !inRecentCommitWindow) continue;
 
     if (candidateNorm === entry.norm) {
@@ -13021,7 +13021,7 @@ export class ErrorOverlay {}
         if (
           norm &&
           norm === sessionObj.lastDeepgramSpokenNorm &&
-          Date.now() - sessionObj.lastDeepgramSpokenAt < 3000
+          Date.now() - sessionObj.lastDeepgramSpokenAt < 900
         ) {
           if (!continueTurn) {
             safeSend({ type: 'interim_transcript', text: '' });
@@ -13109,9 +13109,9 @@ export class ErrorOverlay {}
           }
           query.set('encoding', 'linear16');
           query.set('sample_rate', '16000');
-          query.set('eot_threshold', '0.62');
-          query.set('eager_eot_threshold', '0.42');
-          query.set('eot_timeout_ms', '950');
+          query.set('eot_threshold', '0.56');
+          query.set('eager_eot_threshold', '0.40');
+          query.set('eot_timeout_ms', '800');
         } else {
           query.set('model', activeTier);
           query.set('language', activeTier === 'nova-3' ? sttLang : isMulti ? 'multi' : sttLang);
@@ -13121,8 +13121,8 @@ export class ErrorOverlay {}
           query.set('interim_results', 'true');
           query.set('smart_format', 'true');
           query.set('numerals', 'true');
-          query.set('endpointing', '300');
-          query.set('utterance_end_ms', '900');
+          query.set('endpointing', '250');
+          query.set('utterance_end_ms', '750');
           query.set('vad_events', 'true');
           query.set('punctuate', 'true');
           query.set('filler_words', 'false');
@@ -13306,7 +13306,7 @@ export class ErrorOverlay {}
               });
 
               if (sessionObj.dgWaitSpokenWords.length > 0) {
-                if (Date.now() - sessionObj.dgWaitSpokenAt >= 3500) {
+                if (Date.now() - sessionObj.dgWaitSpokenAt >= 1400) {
                   sessionObj.dgWaitSpokenWords = [];
                 } else if (cleanTurnText) {
                   cleanTurnText = sanitizeTranscriptPhrase(
@@ -13432,7 +13432,7 @@ export class ErrorOverlay {}
 
               sessionObj.latestInterimText = '';
               if (sessionObj.dgWaitSpokenWords.length > 0) {
-                if (Date.now() - sessionObj.dgWaitSpokenAt >= 3500) {
+                if (Date.now() - sessionObj.dgWaitSpokenAt >= 1400) {
                   sessionObj.dgWaitSpokenWords = [];
                 } else if (rawText) {
                   rawText = sanitizeTranscriptPhrase(
@@ -13473,8 +13473,8 @@ export class ErrorOverlay {}
                   const remWaitMs = /^\[laughter\]$/i.test(split.remainder.trim())
                     ? 760
                     : /[.!?]$/.test(split.remainder.trim())
-                      ? 110
-                      : 340;
+                      ? 80
+                      : 240;
                   sessionObj.dgFlushTimer = setTimeout(() => {
                     flushDeepgramBuffer(false);
                   }, remWaitMs);
@@ -13492,7 +13492,7 @@ export class ErrorOverlay {}
                 flushDeepgramBuffer(false);
               } else {
                 if (sessionObj.dgFlushTimer) clearTimeout(sessionObj.dgFlushTimer);
-                const flushWaitMs = isLaughOnly ? 780 : /[.!?]$/.test(buf) ? 90 : 340;
+                const flushWaitMs = isLaughOnly ? 780 : /[.!?]$/.test(buf) ? 70 : 240;
                 sessionObj.dgFlushTimer = setTimeout(() => {
                   flushDeepgramBuffer(false);
                 }, flushWaitMs);
@@ -14051,7 +14051,7 @@ export class ErrorOverlay {}
             return;
           }
 
-          if (!isKeepClockSilence && frameRms >= 0.0025 && (sessionObj.pendingTurnReset || sessionObj.turnSpokenLocked)) {
+          if (!isKeepClockSilence && frameRms >= 0.0012 && (sessionObj.pendingTurnReset || sessionObj.turnSpokenLocked)) {
             if (
               sessionObj.turnSpokenLocked ||
               sessionObj.turnSpokenNorm ||
@@ -14459,10 +14459,10 @@ export class ErrorOverlay {}
               if (sessionObj.dgWs && sessionObj.dgWs.readyState === WebSocket.OPEN) {
                 try {
                   if (sessionObj.dgTier === 'flux') {
-                    // Send a brief trailing silence cushion (160ms @ 16kHz PCM16) before ForceEndTurn
+                    // Send a brief trailing silence cushion (60ms @ 16kHz PCM16) before ForceEndTurn
                     // so PTT/pause releases commit the final syllable cleanly without stalling Flux's turn clock.
                     if (hadAudio || sessionObj.dgFluxTurnActive) {
-                      sessionObj.dgWs.send(Buffer.alloc(5120));
+                      sessionObj.dgWs.send(Buffer.alloc(1920));
                       sessionObj.dgLastAudioSentAt = Date.now();
                     }
                     if (sessionObj.dgFluxTurnActive || finalizedReady || hasInterim || hadAudio) {
@@ -14470,7 +14470,7 @@ export class ErrorOverlay {}
                     }
                   } else {
                     if (hadAudio) {
-                      sessionObj.dgWs.send(Buffer.alloc(6400));
+                      sessionObj.dgWs.send(Buffer.alloc(1920));
                       sessionObj.dgLastAudioSentAt = Date.now();
                     }
                     sessionObj.dgWs.send(JSON.stringify({ type: 'Finalize' }));
@@ -14499,7 +14499,7 @@ export class ErrorOverlay {}
                   if (
                     norm &&
                     norm === sessionObj.lastDeepgramSpokenNorm &&
-                    Date.now() - sessionObj.lastDeepgramSpokenAt < 3000
+                    Date.now() - sessionObj.lastDeepgramSpokenAt < 900
                   ) {
                     sessionObj.cartesiaBridge?.finishActiveContext();
                     flushTwilioStreamTail(sessionObj.callSid);
@@ -14527,7 +14527,7 @@ export class ErrorOverlay {}
                   flushTwilioStreamTail(sessionObj.callSid);
                   safeSend({ type: 'interim_transcript', text: '' });
                 }
-              }, 220);
+              }, 140);
               return;
             }
 
@@ -14568,7 +14568,7 @@ export class ErrorOverlay {}
                 if (sessionObj.pendingTurnReset && !sessionObj.turnAudioSent) {
                   rotateGeminiLiveStt();
                 }
-              }, 1100);
+              }, 550);
               return;
             }
 
@@ -14595,7 +14595,7 @@ export class ErrorOverlay {}
                   if (sessionObj.pendingTurnReset && !sessionObj.turnAudioSent) {
                     rotateGeminiLiveStt();
                   }
-                }, 1100);
+                }, 550);
               }
             }
             await flushPromise;

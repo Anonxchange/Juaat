@@ -1497,14 +1497,14 @@ export function DialerPanel({
       const remainingMs = Math.max(0, (timeRef.current - now) * 1000);
 
       if (isSelfPreview) {
-        const duckUntil = Date.now() + Math.min(remainingMs + 900, 25000);
+        const duckUntil = Date.now() + Math.min(remainingMs + 320, 25000);
         previewDuckUntilRef.current = Math.max(previewDuckUntilRef.current, duckUntil);
         speakerDuckUntilRef.current = Math.max(speakerDuckUntilRef.current, duckUntil);
       } else if (!speakerMutedRef.current && speakerVolumeRef.current > 0.02) {
         const nowMs = Date.now();
-        if (!isCallerReturnDucked() && audioRms >= 0.04) {
-          callerRmsRef.current = Math.max(callerRmsRef.current * 0.7, audioRms);
-          callerLoudUntilRef.current = Math.max(callerLoudUntilRef.current, nowMs + remainingMs + 80);
+        if (audioRms >= 0.015 && (!isCallerReturnDucked() || audioRms >= 0.018)) {
+          callerRmsRef.current = Math.max(callerRmsRef.current * 0.72, audioRms);
+          callerLoudUntilRef.current = Math.max(callerLoudUntilRef.current, nowMs + remainingMs + 140);
         }
         if (audioRms >= 0.018) {
           if (nowMs - lastCallerTimerResetAtRef.current >= 120 || !callerTimerRef.current) {
@@ -2007,6 +2007,7 @@ export function DialerPanel({
               message?: string;
               provider?: string;
               deepgramTier?: 'flux' | 'nova-3' | 'nova-2';
+              deepgramConfigured?: boolean;
               binaryPcmSupported?: boolean;
               model?: string;
               usedFallbackModel?: boolean;
@@ -2025,11 +2026,28 @@ export function DialerPanel({
             };
             if (msg.type === 'ready') {
               binaryPcmSupportedRef.current = Boolean(msg.binaryPcmSupported);
+              if (typeof msg.deepgramConfigured === 'boolean') {
+                deepgramConfiguredRef.current = msg.deepgramConfigured;
+              }
               if (typeof msg.twilioStreamConnected === 'boolean') {
                 setTwilioStreamConnected(msg.twilioStreamConnected);
               }
             } else if (msg.type === 'stt_ready') {
               sttFallbackRef.current = false;
+              if (typeof msg.provider === 'string' && msg.provider.startsWith('deepgram-')) {
+                deepgramConfiguredRef.current = true;
+                const tierLabel =
+                  msg.deepgramTier === 'flux'
+                    ? 'Deepgram Flux'
+                    : msg.deepgramTier === 'nova-3'
+                      ? 'Deepgram Nova-3'
+                      : msg.deepgramTier === 'nova-2'
+                        ? 'Deepgram Nova-2'
+                        : 'Deepgram';
+                setSttConfigStatus(`${tierLabel} · ${sttLanguageRef.current}`);
+              } else {
+                setSttConfigStatus(`Gemini Live · ${sttLanguageRef.current}`);
+              }
             } else if (msg.type === 'stt_reconfigured') {
               const langLabel = msg.sttLanguage || sttLanguageRef.current;
               const termCount = typeof msg.keytermCount === 'number' ? msg.keytermCount : 0;
@@ -2134,7 +2152,7 @@ export function DialerPanel({
                     playbackCtxRef.current && nextPreviewTimeRef.current > playbackCtxRef.current.currentTime
                       ? (nextPreviewTimeRef.current - playbackCtxRef.current.currentTime) * 1000
                       : 0;
-                  const tailMs = Math.max(900, Math.min(remainingPreviewMs + 900, 25000));
+                  const tailMs = Math.max(320, Math.min(remainingPreviewMs + 320, 25000));
                   const duckUntil = Date.now() + tailMs;
                   previewDuckUntilRef.current = duckUntil;
                   speakerDuckUntilRef.current = duckUntil;
@@ -2984,20 +3002,20 @@ export function DialerPanel({
           echoGuardEnabledRef.current &&
           (now < callerLoudUntilRef.current || (speakingRef.current && now < echoGuardUntilRef.current));
         const speakerBleedFloor = callerIsLoud
-          ? Math.max(0.0022, Math.min(0.0065, callerRmsRef.current * speakerVolumeRef.current * 0.12))
+          ? Math.max(0.0035, Math.min(0.014, callerRmsRef.current * speakerVolumeRef.current * 0.22))
           : 0;
         const baseThreshold = callerIsLoud
-          ? Math.max(speakerBleedFloor, session.noiseFloor * 1.45)
+          ? Math.max(speakerBleedFloor, session.noiseFloor * 1.7)
           : Math.max(0.0008, session.noiseFloor * 1.25);
 
         let isVoice = false;
         let confirmedVoice = false;
         if (session.sileroReady) {
           const prob = session.sileroProb;
-          const onsetProb = callerIsLoud ? 0.62 : 0.50;
-          const sustainProb = callerIsLoud ? 0.42 : 0.34;
-          const energyFloor = callerIsLoud ? Math.max(speakerBleedFloor, 0.0022) : 0.00035;
-          isVoice = (prob >= sustainProb || (rms > baseThreshold * 1.35 && voiceLikelihood >= 0.45)) && rms >= energyFloor;
+          const onsetProb = callerIsLoud ? 0.66 : 0.50;
+          const sustainProb = callerIsLoud ? 0.46 : 0.34;
+          const energyFloor = callerIsLoud ? Math.max(speakerBleedFloor, 0.0035) : 0.00035;
+          isVoice = (prob >= sustainProb || (rms > baseThreshold * 1.4 && voiceLikelihood >= 0.48)) && rms >= energyFloor;
           if (isVoice) {
             session.consecutiveVoiceFrames += 1;
             session.lastVoiceAt = now;
@@ -3045,11 +3063,10 @@ export function DialerPanel({
           syncAudioGains();
         }
 
-        // Path A1 (STT -> TTS): Continuous live mic PCM16 stream with caller-bleed pre-roll isolation
-        // so the other person's speaker audio never confuses STT or holds turns open, while your first syllable is never clipped.
+        // Path A1 (STT -> TTS): Continuous live mic PCM16 stream with strict caller-bleed isolation
+        // so the other person's speaker audio never enters STT, preRoll, or holds turns open.
         if (isStreamingStt) {
-          const trailingSilenceMs = deepgramConfiguredRef.current ? 520 : 420;
-          const maxPreRoll = Math.max(4, Math.min(10, Math.round(220 / Math.max(15, frameDurationMs))));
+          const trailingSilenceMs = deepgramConfiguredRef.current ? 340 : 360;
           if (session.speechDetected && !confirmedVoice && now - session.lastVoiceAt >= trailingSilenceMs) {
             session.speechDetected = false;
             session.preRoll = [];
@@ -3062,24 +3079,18 @@ export function DialerPanel({
               liveWsRef.current!.send(JSON.stringify({ type: 'flush_phrase' }));
             }
           }
-          if (callerIsLoud && !confirmedVoice && !session.speechDetected) {
-            session.preRoll.push(pcm16Bytes);
-            if (session.preRoll.length > maxPreRoll) session.preRoll.shift();
-            if (wsOpen && now - lastKeepClockAtRef.current >= 220) {
+          // Drop speaker bleed both between turns and during mid-turn pauses (never buffer it into preRoll)
+          if (callerIsLoud && !isVoice) {
+            if (!session.speechDetected) {
+              session.preRoll = [];
+            }
+            if (wsOpen && now - lastKeepClockAtRef.current >= 160) {
               lastKeepClockAtRef.current = now;
               sendPcmFrameToLiveWs(liveWsRef.current!, 'mic_pcm16', keepClockSilenceRef.current);
             }
             return;
           }
-          if (justStartedSpeech && session.preRoll.length > 0) {
-            for (const preChunk of session.preRoll) {
-              if (wsOpen) {
-                sendPcmFrameToLiveWs(liveWsRef.current!, 'mic_pcm16', preChunk);
-              } else {
-                session.pendingWsChunks.push(preChunk);
-                if (session.pendingWsChunks.length > 150) session.pendingWsChunks.shift();
-              }
-            }
+          if (session.preRoll.length > 0) {
             session.preRoll = [];
           }
           if (wsOpen) {
