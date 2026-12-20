@@ -12481,6 +12481,10 @@ export class ErrorOverlay {}
         }
       };
 
+      // Deepgram recommends 80ms linear16 chunks (2560 bytes @ 16kHz mono PCM16) for Flux stability & accuracy
+      const DG_FLUX_CHUNK_BYTES = 2560;
+      let dgOutBuf: Buffer = Buffer.alloc(0);
+
       const clearRawPcmBuffer = () => {
         sessionObj.pendingRawPcmChunks = [];
         sessionObj.pendingRawPcmBytes = 0;
@@ -12935,6 +12939,7 @@ export class ErrorOverlay {}
         sessionObj.dgSpokenTurnIndices.clear();
         sessionObj.dgEagerWarmSent = false;
         sessionObj.dgPendingPcmQueue = [];
+        dgOutBuf = Buffer.alloc(0);
         sessionObj.dgFinalBuffer = '';
         sessionObj.dgTurnConsumedNorm = '';
         sessionObj.dgTurnLastTranscript = '';
@@ -13109,9 +13114,9 @@ export class ErrorOverlay {}
           }
           query.set('encoding', 'linear16');
           query.set('sample_rate', '16000');
-          query.set('eot_threshold', '0.56');
-          query.set('eager_eot_threshold', '0.40');
-          query.set('eot_timeout_ms', '800');
+          query.set('eot_threshold', '0.7');
+          query.set('eager_eot_threshold', '0.5');
+          query.set('eot_timeout_ms', '2800');
         } else {
           query.set('model', activeTier);
           query.set('language', activeTier === 'nova-3' ? sttLang : isMulti ? 'multi' : sttLang);
@@ -13121,8 +13126,8 @@ export class ErrorOverlay {}
           query.set('interim_results', 'true');
           query.set('smart_format', 'true');
           query.set('numerals', 'true');
-          query.set('endpointing', '250');
-          query.set('utterance_end_ms', '750');
+          query.set('endpointing', '450');
+          query.set('utterance_end_ms', '1100');
           query.set('vad_events', 'true');
           query.set('punctuate', 'true');
           query.set('filler_words', 'false');
@@ -13473,8 +13478,8 @@ export class ErrorOverlay {}
                   const remWaitMs = /^\[laughter\]$/i.test(split.remainder.trim())
                     ? 760
                     : /[.!?]$/.test(split.remainder.trim())
-                      ? 80
-                      : 240;
+                      ? 140
+                      : 360;
                   sessionObj.dgFlushTimer = setTimeout(() => {
                     flushDeepgramBuffer(false);
                   }, remWaitMs);
@@ -13492,7 +13497,7 @@ export class ErrorOverlay {}
                 flushDeepgramBuffer(false);
               } else {
                 if (sessionObj.dgFlushTimer) clearTimeout(sessionObj.dgFlushTimer);
-                const flushWaitMs = isLaughOnly ? 780 : /[.!?]$/.test(buf) ? 70 : 240;
+                const flushWaitMs = isLaughOnly ? 780 : /[.!?]$/.test(buf) ? 120 : 360;
                 sessionObj.dgFlushTimer = setTimeout(() => {
                   flushDeepgramBuffer(false);
                 }, flushWaitMs);
@@ -14040,8 +14045,13 @@ export class ErrorOverlay {}
               sessionObj.dgAudioSinceFlush = true;
             }
             if (sessionObj.dgWs && sessionObj.dgWs.readyState === WebSocket.OPEN) {
-              sessionObj.dgWs.send(pcmBuf);
-              sessionObj.dgLastAudioSentAt = Date.now();
+              dgOutBuf = dgOutBuf.length === 0 ? pcmBuf : Buffer.concat([dgOutBuf, pcmBuf]);
+              while (dgOutBuf.length >= DG_FLUX_CHUNK_BYTES) {
+                const packet = dgOutBuf.subarray(0, DG_FLUX_CHUNK_BYTES);
+                dgOutBuf = dgOutBuf.subarray(DG_FLUX_CHUNK_BYTES);
+                sessionObj.dgWs.send(packet);
+                sessionObj.dgLastAudioSentAt = Date.now();
+              }
             } else {
               sessionObj.dgPendingPcmQueue.push(pcmBuf);
               if (sessionObj.dgPendingPcmQueue.length > 120) {
@@ -14458,21 +14468,17 @@ export class ErrorOverlay {}
               sessionObj.dgAudioSinceFlush = false;
               if (sessionObj.dgWs && sessionObj.dgWs.readyState === WebSocket.OPEN) {
                 try {
+                  // Flush any remaining sub-80ms PCM bytes first so the final syllable is never clipped
+                  if (dgOutBuf.length > 0) {
+                    sessionObj.dgWs.send(dgOutBuf);
+                    dgOutBuf = Buffer.alloc(0);
+                    sessionObj.dgLastAudioSentAt = Date.now();
+                  }
                   if (sessionObj.dgTier === 'flux') {
-                    // Send a brief trailing silence cushion (60ms @ 16kHz PCM16) before ForceEndTurn
-                    // so PTT/pause releases commit the final syllable cleanly without stalling Flux's turn clock.
-                    if (hadAudio || sessionObj.dgFluxTurnActive) {
-                      sessionObj.dgWs.send(Buffer.alloc(1920));
-                      sessionObj.dgLastAudioSentAt = Date.now();
-                    }
                     if (sessionObj.dgFluxTurnActive || finalizedReady || hasInterim || hadAudio) {
                       sessionObj.dgWs.send(JSON.stringify({ type: 'ForceEndTurn' }));
                     }
                   } else {
-                    if (hadAudio) {
-                      sessionObj.dgWs.send(Buffer.alloc(1920));
-                      sessionObj.dgLastAudioSentAt = Date.now();
-                    }
                     sessionObj.dgWs.send(JSON.stringify({ type: 'Finalize' }));
                   }
                 } catch {
@@ -14527,7 +14533,7 @@ export class ErrorOverlay {}
                   flushTwilioStreamTail(sessionObj.callSid);
                   safeSend({ type: 'interim_transcript', text: '' });
                 }
-              }, 140);
+              }, 300);
               return;
             }
 

@@ -768,7 +768,7 @@ export function DialerPanel({
       ...(targetId && targetId !== 'default' ? { deviceId: { ideal: targetId } } : {}),
       channelCount: { ideal: 1 },
       echoCancellation: true,
-      noiseSuppression: !rawConsonants,
+      noiseSuppression: false,
       autoGainControl: !rawConsonants,
     };
   };
@@ -1502,7 +1502,7 @@ export function DialerPanel({
         speakerDuckUntilRef.current = Math.max(speakerDuckUntilRef.current, duckUntil);
       } else if (!speakerMutedRef.current && speakerVolumeRef.current > 0.02) {
         const nowMs = Date.now();
-        if (audioRms >= 0.015 && (!isCallerReturnDucked() || audioRms >= 0.018)) {
+        if (!isCallerReturnDucked() && audioRms >= 0.03) {
           callerRmsRef.current = Math.max(callerRmsRef.current * 0.72, audioRms);
           callerLoudUntilRef.current = Math.max(callerLoudUntilRef.current, nowMs + remainingMs + 140);
         }
@@ -3002,20 +3002,20 @@ export function DialerPanel({
           echoGuardEnabledRef.current &&
           (now < callerLoudUntilRef.current || (speakingRef.current && now < echoGuardUntilRef.current));
         const speakerBleedFloor = callerIsLoud
-          ? Math.max(0.0035, Math.min(0.014, callerRmsRef.current * speakerVolumeRef.current * 0.22))
+          ? Math.max(0.0022, Math.min(0.008, callerRmsRef.current * speakerVolumeRef.current * 0.14))
           : 0;
         const baseThreshold = callerIsLoud
-          ? Math.max(speakerBleedFloor, session.noiseFloor * 1.7)
+          ? Math.max(speakerBleedFloor, session.noiseFloor * 1.4)
           : Math.max(0.0008, session.noiseFloor * 1.25);
 
         let isVoice = false;
         let confirmedVoice = false;
         if (session.sileroReady) {
           const prob = session.sileroProb;
-          const onsetProb = callerIsLoud ? 0.66 : 0.50;
-          const sustainProb = callerIsLoud ? 0.46 : 0.34;
-          const energyFloor = callerIsLoud ? Math.max(speakerBleedFloor, 0.0035) : 0.00035;
-          isVoice = (prob >= sustainProb || (rms > baseThreshold * 1.4 && voiceLikelihood >= 0.48)) && rms >= energyFloor;
+          const onsetProb = callerIsLoud ? 0.58 : 0.48;
+          const sustainProb = callerIsLoud ? 0.38 : 0.32;
+          const energyFloor = callerIsLoud ? Math.max(speakerBleedFloor, 0.0018) : 0.00035;
+          isVoice = (prob >= sustainProb || (rms > baseThreshold * 1.3 && voiceLikelihood >= 0.42)) && rms >= energyFloor;
           if (isVoice) {
             session.consecutiveVoiceFrames += 1;
             session.lastVoiceAt = now;
@@ -3063,32 +3063,21 @@ export function DialerPanel({
           syncAudioGains();
         }
 
-        // Path A1 (STT -> TTS): Continuous live mic PCM16 stream with strict caller-bleed isolation
-        // so the other person's speaker audio never enters STT, preRoll, or holds turns open.
+        // Path A1 (STT -> TTS): Always send a continuous, uncut mic PCM16 stream to STT.
+        // Never drop frames or inject zeroes during speech; let Deepgram Flux/Nova own turn detection
+        // in Hands-Free mode (ForceEndTurn is reserved for Push-to-Talk or Gemini Live STT fallback).
         if (isStreamingStt) {
-          const trailingSilenceMs = deepgramConfiguredRef.current ? 340 : 360;
-          if (session.speechDetected && !confirmedVoice && now - session.lastVoiceAt >= trailingSilenceMs) {
+          if (session.speechDetected && !confirmedVoice && now - session.lastVoiceAt >= 650) {
             session.speechDetected = false;
             session.preRoll = [];
             micSpeechDetectedRef.current = false;
             setMicSpeechDetected(false);
             notifyMicActivity(false);
             syncAudioGains();
-            if (wsOpen) {
+            if (!deepgramConfiguredRef.current && wsOpen) {
               lastFlushPhraseAtRef.current = now;
               liveWsRef.current!.send(JSON.stringify({ type: 'flush_phrase' }));
             }
-          }
-          // Drop speaker bleed both between turns and during mid-turn pauses (never buffer it into preRoll)
-          if (callerIsLoud && !isVoice) {
-            if (!session.speechDetected) {
-              session.preRoll = [];
-            }
-            if (wsOpen && now - lastKeepClockAtRef.current >= 160) {
-              lastKeepClockAtRef.current = now;
-              sendPcmFrameToLiveWs(liveWsRef.current!, 'mic_pcm16', keepClockSilenceRef.current);
-            }
-            return;
           }
           if (session.preRoll.length > 0) {
             session.preRoll = [];
