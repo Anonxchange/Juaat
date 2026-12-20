@@ -1088,7 +1088,7 @@ export function DialerPanel({
     if (!echoGuardEnabledRef.current || activeCallRef.current?.mode !== 'pstn') {
       return;
     }
-    const boundedMs = Math.max(180, Math.min(4500, Math.round(durationMs)));
+    const boundedMs = Math.max(160, Math.min(2800, Math.round(durationMs)));
     const nextUntil = Date.now() + boundedMs;
     if (nextUntil > echoGuardUntilRef.current) {
       echoGuardUntilRef.current = nextUntil;
@@ -1502,9 +1502,9 @@ export function DialerPanel({
         speakerDuckUntilRef.current = Math.max(speakerDuckUntilRef.current, duckUntil);
       } else if (!speakerMutedRef.current && speakerVolumeRef.current > 0.02) {
         const nowMs = Date.now();
-        if (!isCallerReturnDucked() && audioRms >= 0.02) {
+        if (!isCallerReturnDucked() && audioRms >= 0.04) {
           callerRmsRef.current = Math.max(callerRmsRef.current * 0.7, audioRms);
-          callerLoudUntilRef.current = Math.max(callerLoudUntilRef.current, nowMs + remainingMs + 100);
+          callerLoudUntilRef.current = Math.max(callerLoudUntilRef.current, nowMs + remainingMs + 80);
         }
         if (audioRms >= 0.018) {
           if (nowMs - lastCallerTimerResetAtRef.current >= 120 || !callerTimerRef.current) {
@@ -2101,7 +2101,7 @@ export function DialerPanel({
                 speakerDuckUntilRef.current = Math.max(speakerDuckUntilRef.current, preDuck);
               }
               if (activeCallRef.current?.mode === 'pstn') {
-                triggerEchoGuardWindow(1200);
+                triggerEchoGuardWindow(700);
               } else {
                 syncAudioGains();
               }
@@ -2143,8 +2143,8 @@ export function DialerPanel({
               if (!msg.aborted && activeCallRef.current?.mode === 'pstn') {
                 const guardMs =
                   typeof msg.pacerRemainingMs === 'number' && msg.pacerRemainingMs > 0
-                    ? msg.pacerRemainingMs + 750
-                    : Math.max(750, (msg.audioDurationMs || 350) + 750);
+                    ? msg.pacerRemainingMs + 280
+                    : Math.max(280, (msg.audioDurationMs || 300) + 280);
                 triggerEchoGuardWindow(guardMs);
               } else {
                 syncAudioGains();
@@ -2984,19 +2984,19 @@ export function DialerPanel({
           echoGuardEnabledRef.current &&
           (now < callerLoudUntilRef.current || (speakingRef.current && now < echoGuardUntilRef.current));
         const speakerBleedFloor = callerIsLoud
-          ? Math.max(0.0045, Math.min(0.011, callerRmsRef.current * speakerVolumeRef.current * 0.19))
+          ? Math.max(0.0018, Math.min(0.0045, callerRmsRef.current * speakerVolumeRef.current * 0.08))
           : 0;
         const baseThreshold = callerIsLoud
-          ? Math.max(speakerBleedFloor, session.noiseFloor * 1.75)
+          ? Math.max(speakerBleedFloor, session.noiseFloor * 1.35)
           : Math.max(0.0008, session.noiseFloor * 1.25);
 
         let isVoice = false;
         let confirmedVoice = false;
         if (session.sileroReady) {
           const prob = session.sileroProb;
-          const onsetProb = callerIsLoud ? 0.72 : 0.50;
-          const sustainProb = callerIsLoud ? 0.52 : 0.34;
-          const energyFloor = callerIsLoud ? Math.max(speakerBleedFloor, 0.003) : 0.00035;
+          const onsetProb = callerIsLoud ? 0.58 : 0.50;
+          const sustainProb = callerIsLoud ? 0.40 : 0.34;
+          const energyFloor = callerIsLoud ? Math.max(speakerBleedFloor, 0.0009) : 0.00035;
           isVoice = (prob >= sustainProb || (rms > baseThreshold * 1.35 && voiceLikelihood >= 0.45)) && rms >= energyFloor;
           if (isVoice) {
             session.consecutiveVoiceFrames += 1;
@@ -3060,13 +3060,7 @@ export function DialerPanel({
               liveWsRef.current!.send(JSON.stringify({ type: 'flush_phrase' }));
             }
           }
-          if (callerIsLoud && !confirmedVoice && !session.speechDetected) {
-            if (wsOpen && now - lastKeepClockAtRef.current >= 220) {
-              lastKeepClockAtRef.current = now;
-              sendPcmFrameToLiveWs(liveWsRef.current!, 'mic_pcm16', keepClockSilenceRef.current);
-            }
-            return;
-          }
+          // Keep streaming real mic frames continuously in full-duplex mode; browser AEC + server echo filter handle speaker bleed without delaying onset.
           if (wsOpen) {
             while (session.pendingWsChunks.length > 0) {
               const queued = session.pendingWsChunks.shift();

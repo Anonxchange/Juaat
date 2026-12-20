@@ -2716,21 +2716,19 @@ function shouldSuppressCallerReturn(callSid: string, rawMulaw?: Buffer): boolean
     return false;
   }
   const twilioStream = twilioLiveStreams.get(callSid);
-  if (twilioStream?.pacer.isTransmitting()) {
-    return true;
-  }
   const now = Date.now();
-  const withinShortTail = twilioStream?.pacer.isSendingOrWithinTail(160) ?? false;
-  if (withinShortTail) {
-    return true;
+  const activePlayback =
+    Boolean(twilioStream?.pacer.isTransmitting()) ||
+    Boolean(twilioStream?.pacer.isSendingOrWithinTail(180)) ||
+    now < session.outboundEchoGuardUntil;
+  if (!activePlayback) {
+    return false;
   }
-  if (now < session.outboundEchoGuardUntil || twilioStream?.pacer.isSendingOrWithinTail(220)) {
-    if (rawMulaw && !isMulawBufferSilent(rawMulaw, 620)) {
-      return false;
-    }
-    return true;
+  // Never hard-drop audible caller speech during full-duplex talkover; only suppress quiet/faint return bleed
+  if (rawMulaw && !isMulawBufferSilent(rawMulaw, 420)) {
+    return false;
   }
-  return false;
+  return true;
 }
 
 function isLikelyEchoOrDuplicateSpeech(
@@ -2749,8 +2747,8 @@ function isLikelyEchoOrDuplicateSpeech(
 
   for (let i = recent.length - 1; i >= 0; i--) {
     const entry = recent[i];
-    const inActivePlaybackEchoWindow = ttsInFlight || now <= entry.playbackEndAt + 1900;
-    const inRecentCommitWindow = now <= entry.playbackEndAt + 3200 && now - entry.spokenAt <= 4500;
+    const inActivePlaybackEchoWindow = ttsInFlight || now <= entry.playbackEndAt + 1100;
+    const inRecentCommitWindow = now <= entry.playbackEndAt + 1900 && now - entry.spokenAt <= 3200;
     if (!inActivePlaybackEchoWindow && !inRecentCommitWindow) continue;
 
     if (candidateNorm === entry.norm) {
@@ -11906,10 +11904,10 @@ export class ErrorOverlay {}
             if (rawMulaw.length > 0) {
               if (isMulawBufferSilent(rawMulaw)) {
                 silentCallerStreak += 1;
-                if (silentCallerStreak === 1 && pendingCallerChunks.length > 0) {
-                  // Bridge single 20ms soft syllable dips cleanly so caller speech never breaks
+                if (silentCallerStreak <= 3 && pendingCallerChunks.length > 0) {
+                  // Bridge up to 60ms of soft syllable dips cleanly so caller speech never breaks
                   pendingCallerChunks.push(rawMulaw);
-                  flushCallerAudio();
+                  if (silentCallerStreak >= 3) flushCallerAudio();
                 } else if (pendingCallerChunks.length > 0) {
                   flushCallerAudio();
                 }
@@ -12171,10 +12169,10 @@ export class ErrorOverlay {}
             if (rawMulaw.length > 0) {
               if (isMulawBufferSilent(rawMulaw)) {
                 silentCallerStreak += 1;
-                if (silentCallerStreak === 1 && pendingCallerChunks.length > 0) {
-                  // Bridge single 20ms soft syllable dips cleanly so caller speech never breaks
+                if (silentCallerStreak <= 3 && pendingCallerChunks.length > 0) {
+                  // Bridge up to 60ms of soft syllable dips cleanly so caller speech never breaks
                   pendingCallerChunks.push(rawMulaw);
-                  flushCallerAudio();
+                  if (silentCallerStreak >= 3) flushCallerAudio();
                 } else if (pendingCallerChunks.length > 0) {
                   flushCallerAudio();
                 }
