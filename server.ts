@@ -11907,7 +11907,11 @@ export class ErrorOverlay {}
                 if (silentCallerStreak <= 3 && pendingCallerChunks.length > 0) {
                   // Bridge up to 60ms of soft syllable dips cleanly so caller speech never breaks
                   pendingCallerChunks.push(rawMulaw);
-                  if (silentCallerStreak >= 3) flushCallerAudio();
+                  if (silentCallerStreak >= 3) {
+                    flushCallerAudio();
+                  } else if (!callerFlushTimer) {
+                    callerFlushTimer = setTimeout(flushCallerAudio, 24);
+                  }
                 } else if (pendingCallerChunks.length > 0) {
                   flushCallerAudio();
                 }
@@ -12172,7 +12176,11 @@ export class ErrorOverlay {}
                 if (silentCallerStreak <= 3 && pendingCallerChunks.length > 0) {
                   // Bridge up to 60ms of soft syllable dips cleanly so caller speech never breaks
                   pendingCallerChunks.push(rawMulaw);
-                  if (silentCallerStreak >= 3) flushCallerAudio();
+                  if (silentCallerStreak >= 3) {
+                    flushCallerAudio();
+                  } else if (!callerFlushTimer) {
+                    callerFlushTimer = setTimeout(flushCallerAudio, 24);
+                  }
                 } else if (pendingCallerChunks.length > 0) {
                   flushCallerAudio();
                 }
@@ -12795,12 +12803,12 @@ export class ErrorOverlay {}
                     const longClauseBoundary = buf.length >= 65 && /[,;:—]$/.test(buf);
                     const longBreathSplit = buf.length >= 120;
                     const delayMs = sessionObj.pendingTurnReset
-                      ? 30
+                      ? 25
                       : endsWithSentence
-                        ? 40
+                        ? 30
                         : longClauseBoundary || longBreathSplit
-                          ? 65
-                          : 320;
+                          ? 50
+                          : 180;
                     sessionObj.flushTimer = setTimeout(() => {
                       void flushTranscriptToVoice();
                     }, delayMs);
@@ -13101,9 +13109,9 @@ export class ErrorOverlay {}
           }
           query.set('encoding', 'linear16');
           query.set('sample_rate', '16000');
-          query.set('eot_threshold', '0.72');
-          query.set('eager_eot_threshold', '0.50');
-          query.set('eot_timeout_ms', '1800');
+          query.set('eot_threshold', '0.62');
+          query.set('eager_eot_threshold', '0.42');
+          query.set('eot_timeout_ms', '950');
         } else {
           query.set('model', activeTier);
           query.set('language', activeTier === 'nova-3' ? sttLang : isMulti ? 'multi' : sttLang);
@@ -13113,8 +13121,8 @@ export class ErrorOverlay {}
           query.set('interim_results', 'true');
           query.set('smart_format', 'true');
           query.set('numerals', 'true');
-          query.set('endpointing', '450');
-          query.set('utterance_end_ms', '1200');
+          query.set('endpointing', '300');
+          query.set('utterance_end_ms', '900');
           query.set('vad_events', 'true');
           query.set('punctuate', 'true');
           query.set('filler_words', 'false');
@@ -13484,7 +13492,7 @@ export class ErrorOverlay {}
                 flushDeepgramBuffer(false);
               } else {
                 if (sessionObj.dgFlushTimer) clearTimeout(sessionObj.dgFlushTimer);
-                const flushWaitMs = isLaughOnly ? 780 : /[.!?]$/.test(buf) ? 140 : 550;
+                const flushWaitMs = isLaughOnly ? 780 : /[.!?]$/.test(buf) ? 90 : 340;
                 sessionObj.dgFlushTimer = setTimeout(() => {
                   flushDeepgramBuffer(false);
                 }, flushWaitMs);
@@ -14451,10 +14459,10 @@ export class ErrorOverlay {}
               if (sessionObj.dgWs && sessionObj.dgWs.readyState === WebSocket.OPEN) {
                 try {
                   if (sessionObj.dgTier === 'flux') {
-                    // Send a brief trailing silence cushion (320ms @ 16kHz PCM16) before ForceEndTurn
-                    // so PTT releases commit the final syllable cleanly without stalling Flux's turn clock.
+                    // Send a brief trailing silence cushion (160ms @ 16kHz PCM16) before ForceEndTurn
+                    // so PTT/pause releases commit the final syllable cleanly without stalling Flux's turn clock.
                     if (hadAudio || sessionObj.dgFluxTurnActive) {
-                      sessionObj.dgWs.send(Buffer.alloc(10240));
+                      sessionObj.dgWs.send(Buffer.alloc(5120));
                       sessionObj.dgLastAudioSentAt = Date.now();
                     }
                     if (sessionObj.dgFluxTurnActive || finalizedReady || hasInterim || hadAudio) {
@@ -14519,7 +14527,7 @@ export class ErrorOverlay {}
                   flushTwilioStreamTail(sessionObj.callSid);
                   safeSend({ type: 'interim_transcript', text: '' });
                 }
-              }, 420);
+              }, 220);
               return;
             }
 
@@ -14554,7 +14562,7 @@ export class ErrorOverlay {}
               sessionObj.finalWaitTimer = setTimeout(() => {
                 sessionObj.finalWaitTimer = null;
                 void flushTranscriptToVoice();
-              }, 260);
+              }, 160);
               if (sessionObj.turnResetTimer) clearTimeout(sessionObj.turnResetTimer);
               sessionObj.turnResetTimer = setTimeout(() => {
                 if (sessionObj.pendingTurnReset && !sessionObj.turnAudioSent) {

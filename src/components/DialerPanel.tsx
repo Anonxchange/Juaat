@@ -2984,19 +2984,19 @@ export function DialerPanel({
           echoGuardEnabledRef.current &&
           (now < callerLoudUntilRef.current || (speakingRef.current && now < echoGuardUntilRef.current));
         const speakerBleedFloor = callerIsLoud
-          ? Math.max(0.0018, Math.min(0.0045, callerRmsRef.current * speakerVolumeRef.current * 0.08))
+          ? Math.max(0.0022, Math.min(0.0065, callerRmsRef.current * speakerVolumeRef.current * 0.12))
           : 0;
         const baseThreshold = callerIsLoud
-          ? Math.max(speakerBleedFloor, session.noiseFloor * 1.35)
+          ? Math.max(speakerBleedFloor, session.noiseFloor * 1.45)
           : Math.max(0.0008, session.noiseFloor * 1.25);
 
         let isVoice = false;
         let confirmedVoice = false;
         if (session.sileroReady) {
           const prob = session.sileroProb;
-          const onsetProb = callerIsLoud ? 0.58 : 0.50;
-          const sustainProb = callerIsLoud ? 0.40 : 0.34;
-          const energyFloor = callerIsLoud ? Math.max(speakerBleedFloor, 0.0009) : 0.00035;
+          const onsetProb = callerIsLoud ? 0.62 : 0.50;
+          const sustainProb = callerIsLoud ? 0.42 : 0.34;
+          const energyFloor = callerIsLoud ? Math.max(speakerBleedFloor, 0.0022) : 0.00035;
           isVoice = (prob >= sustainProb || (rms > baseThreshold * 1.35 && voiceLikelihood >= 0.45)) && rms >= energyFloor;
           if (isVoice) {
             session.consecutiveVoiceFrames += 1;
@@ -3045,9 +3045,11 @@ export function DialerPanel({
           syncAudioGains();
         }
 
-        // Path A1 (STT -> TTS): Truly continuous 32ms live mic PCM16 stream so Deepgram acoustic baseline never drops syllables
+        // Path A1 (STT -> TTS): Continuous live mic PCM16 stream with caller-bleed pre-roll isolation
+        // so the other person's speaker audio never confuses STT or holds turns open, while your first syllable is never clipped.
         if (isStreamingStt) {
-          const trailingSilenceMs = deepgramConfiguredRef.current ? 950 : 520;
+          const trailingSilenceMs = deepgramConfiguredRef.current ? 520 : 420;
+          const maxPreRoll = Math.max(4, Math.min(10, Math.round(220 / Math.max(15, frameDurationMs))));
           if (session.speechDetected && !confirmedVoice && now - session.lastVoiceAt >= trailingSilenceMs) {
             session.speechDetected = false;
             session.preRoll = [];
@@ -3060,7 +3062,26 @@ export function DialerPanel({
               liveWsRef.current!.send(JSON.stringify({ type: 'flush_phrase' }));
             }
           }
-          // Keep streaming real mic frames continuously in full-duplex mode; browser AEC + server echo filter handle speaker bleed without delaying onset.
+          if (callerIsLoud && !confirmedVoice && !session.speechDetected) {
+            session.preRoll.push(pcm16Bytes);
+            if (session.preRoll.length > maxPreRoll) session.preRoll.shift();
+            if (wsOpen && now - lastKeepClockAtRef.current >= 220) {
+              lastKeepClockAtRef.current = now;
+              sendPcmFrameToLiveWs(liveWsRef.current!, 'mic_pcm16', keepClockSilenceRef.current);
+            }
+            return;
+          }
+          if (justStartedSpeech && session.preRoll.length > 0) {
+            for (const preChunk of session.preRoll) {
+              if (wsOpen) {
+                sendPcmFrameToLiveWs(liveWsRef.current!, 'mic_pcm16', preChunk);
+              } else {
+                session.pendingWsChunks.push(preChunk);
+                if (session.pendingWsChunks.length > 150) session.pendingWsChunks.shift();
+              }
+            }
+            session.preRoll = [];
+          }
           if (wsOpen) {
             while (session.pendingWsChunks.length > 0) {
               const queued = session.pendingWsChunks.shift();
