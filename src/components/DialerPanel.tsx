@@ -121,6 +121,7 @@ const AUDIO_ROUTE_MODE_STORAGE_KEY = 'relaytone_audio_route_mode';
 const AUDIO_OUTPUT_DEVICE_STORAGE_KEY = 'relaytone_audio_output_id';
 const MIC_DEVICE_STORAGE_KEY = 'relaytone_mic_device_id';
 const STT_LANGUAGE_STORAGE_KEY = 'relaytone_stt_language';
+const STT_PROVIDER_STORAGE_KEY = 'relaytone_stt_provider';
 const STT_KEYTERMS_TEXT_STORAGE_KEY = 'relaytone_stt_keyterms_text';
 const STT_INCLUDE_CONTACTS_STORAGE_KEY = 'relaytone_stt_include_contacts';
 const HIGH_CLARITY_CAPTURE_STORAGE_KEY = 'relaytone_high_clarity_capture';
@@ -326,6 +327,14 @@ export function DialerPanel({
       return 'multi';
     }
   });
+  const [sttProvider, setSttProvider] = useState<'deepgram' | 'assemblyai'>(() => {
+    try {
+      const saved = window.localStorage.getItem(STT_PROVIDER_STORAGE_KEY);
+      return saved === 'assemblyai' ? 'assemblyai' : 'deepgram';
+    } catch {
+      return 'deepgram';
+    }
+  });
   const [customKeytermsText, setCustomKeytermsText] = useState<string>(() => {
     try {
       return window.localStorage.getItem(STT_KEYTERMS_TEXT_STORAGE_KEY) || '';
@@ -432,6 +441,8 @@ export function DialerPanel({
   contactsRef.current = contacts;
   const sttLanguageRef = useRef(sttLanguage);
   sttLanguageRef.current = sttLanguage;
+  const sttProviderRef = useRef<'deepgram' | 'assemblyai'>(sttProvider);
+  sttProviderRef.current = sttProvider;
   const customKeytermsTextRef = useRef(customKeytermsText);
   customKeytermsTextRef.current = customKeytermsText;
   const includeContactKeytermsRef = useRef(includeContactKeyterms);
@@ -442,6 +453,8 @@ export function DialerPanel({
   s2sNoiseIsolationRef.current = s2sNoiseIsolation;
   const deepgramConfiguredRef = useRef(Boolean(providerStatus?.deepgramConfigured));
   deepgramConfiguredRef.current = Boolean(providerStatus?.deepgramConfigured);
+  const assemblyaiConfiguredRef = useRef(Boolean(providerStatus?.assemblyaiConfigured));
+  assemblyaiConfiguredRef.current = Boolean(providerStatus?.assemblyaiConfigured);
   const lastMicLevelAtRef = useRef<number>(0);
   const lastMicLevelValRef = useRef<number>(0);
 
@@ -507,16 +520,39 @@ export function DialerPanel({
     [customKeytermsText, includeContactKeyterms, activeCall?.name, contactName, contacts, workspace?.name],
   );
 
-  const sendLiveSttConfig = (nextLanguage?: string, nextKeyterms?: string[]) => {
+  const sendLiveSttConfig = (
+    nextLanguage?: string,
+    nextKeyterms?: string[],
+    nextProvider?: 'deepgram' | 'assemblyai',
+  ) => {
     const ws = liveWsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(
       JSON.stringify({
         type: 'config',
+        sttProvider: nextProvider ?? sttProviderRef.current,
         sttLanguage: nextLanguage ?? sttLanguageRef.current,
         keyterms: nextKeyterms ?? collectSttKeyterms(),
       }),
     );
+  };
+
+  const handleSelectSttProvider = (nextProvider: 'deepgram' | 'assemblyai') => {
+    setSttProvider(nextProvider);
+    sttProviderRef.current = nextProvider;
+    try {
+      window.localStorage.setItem(STT_PROVIDER_STORAGE_KEY, nextProvider);
+    } catch {
+      // ignore
+    }
+    if (liveWsRef.current?.readyState === WebSocket.OPEN) {
+      setSttConfigStatus(
+        nextProvider === 'assemblyai'
+          ? 'Switching to AssemblyAI...'
+          : 'Switching to Deepgram Nova-3...',
+      );
+      sendLiveSttConfig(sttLanguageRef.current, collectSttKeyterms(), nextProvider);
+    }
   };
 
   const handleSelectSttLanguage = (nextLang: string) => {
@@ -529,7 +565,7 @@ export function DialerPanel({
     }
     if (liveWsRef.current?.readyState === WebSocket.OPEN) {
       setSttConfigStatus('Updating recognition language...');
-      sendLiveSttConfig(nextLang, collectSttKeyterms());
+      sendLiveSttConfig(nextLang, collectSttKeyterms(), sttProviderRef.current);
     }
   };
 
@@ -1946,6 +1982,7 @@ export function DialerPanel({
           voiceId: workspaceRef.current?.voiceId || '',
           baseVoiceName: workspaceRef.current?.baseVoiceName || 'Charon',
           mode: callMode,
+          sttProvider: sttProviderRef.current,
           sttLanguage: sttLanguageRef.current,
           micControlMode: micControlModeRef.current,
         });
@@ -1970,6 +2007,7 @@ export function DialerPanel({
               echoGuardEnabled:
                 callMode === 'pstn' && !headsetModeRef.current && echoGuardEnabledRef.current,
               s2sNoiseIsolation: s2sNoiseIsolationRef.current,
+              sttProvider: sttProviderRef.current,
               sttLanguage: sttLanguageRef.current,
               micControlMode: micControlModeRef.current,
               keyterms: collectSttKeyterms(),
@@ -2005,6 +2043,9 @@ export function DialerPanel({
               provider?: string;
               deepgramTier?: 'flux' | 'nova-3' | 'nova-2';
               deepgramConfigured?: boolean;
+              assemblyaiConfigured?: boolean;
+              sttProvider?: 'deepgram' | 'assemblyai';
+              assemblyaiModel?: string;
               binaryPcmSupported?: boolean;
               model?: string;
               usedFallbackModel?: boolean;
@@ -2026,12 +2067,18 @@ export function DialerPanel({
               if (typeof msg.deepgramConfigured === 'boolean') {
                 deepgramConfiguredRef.current = msg.deepgramConfigured;
               }
+              if (typeof msg.assemblyaiConfigured === 'boolean') {
+                assemblyaiConfiguredRef.current = msg.assemblyaiConfigured;
+              }
               if (typeof msg.twilioStreamConnected === 'boolean') {
                 setTwilioStreamConnected(msg.twilioStreamConnected);
               }
             } else if (msg.type === 'stt_ready') {
               sttFallbackRef.current = false;
-              if (typeof msg.provider === 'string' && msg.provider.startsWith('deepgram-')) {
+              if (msg.provider === 'assemblyai') {
+                assemblyaiConfiguredRef.current = true;
+                setSttConfigStatus('AssemblyAI 3.7 · Multi');
+              } else if (typeof msg.provider === 'string' && msg.provider.startsWith('deepgram-')) {
                 deepgramConfiguredRef.current = true;
                 const tierLabel =
                   msg.deepgramTier === 'flux'
@@ -2048,7 +2095,9 @@ export function DialerPanel({
             } else if (msg.type === 'stt_reconfigured') {
               const langLabel = msg.sttLanguage || sttLanguageRef.current;
               const termCount = typeof msg.keytermCount === 'number' ? msg.keytermCount : 0;
-              setSttConfigStatus(`Active · ${langLabel} · ${termCount} hints`);
+              const providerLabel =
+                msg.sttProvider === 'assemblyai' ? 'AssemblyAI' : 'Deepgram';
+              setSttConfigStatus(`${providerLabel} · ${langLabel} · ${termCount} hints`);
             } else if (msg.type === 'rvc_connecting') {
               setEngineNotice('Warming up voice conversion worker...');
             } else if (msg.type === 'rvc_ready') {
@@ -2873,7 +2922,7 @@ export function DialerPanel({
           }
           if (
             liveEngineRef.current === 'streaming-stt-tts' &&
-            deepgramConfiguredRef.current &&
+            (deepgramConfiguredRef.current || assemblyaiConfiguredRef.current) &&
             !sttFallbackRef.current &&
             liveWsRef.current?.readyState === WebSocket.OPEN &&
             now - lastKeepClockAtRef.current >= 220
@@ -3071,7 +3120,11 @@ export function DialerPanel({
             setMicSpeechDetected(false);
             notifyMicActivity(false);
             syncAudioGains();
-            if (!deepgramConfiguredRef.current && wsOpen) {
+            if (
+              !deepgramConfiguredRef.current &&
+              !assemblyaiConfiguredRef.current &&
+              wsOpen
+            ) {
               lastFlushPhraseAtRef.current = now;
               liveWsRef.current!.send(JSON.stringify({ type: 'flush_phrase' }));
             }
@@ -3952,6 +4005,7 @@ export function DialerPanel({
                   </span>
                   <span className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-slate-600 shrink-0">
                     <span>
+                      {sttProvider === 'assemblyai' ? 'AssemblyAI' : 'Deepgram'} &middot;{' '}
                       {sttLanguage} &middot; {activeKeytermsPreview.length} hints
                     </span>
                     <SlidersHorizontal className="w-3.5 h-3.5 text-teal-700 shrink-0" />
@@ -5359,6 +5413,37 @@ export function DialerPanel({
             </div>
 
             <div className="p-4 sm:p-5 overflow-y-auto space-y-4">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="dialer-stt-provider"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Recognition Provider
+                </label>
+                <select
+                  id="dialer-stt-provider"
+                  value={sttProvider}
+                  onChange={(e) =>
+                    handleSelectSttProvider(
+                      e.target.value === 'assemblyai' ? 'assemblyai' : 'deepgram',
+                    )
+                  }
+                  className="w-full h-10 px-3 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-700"
+                >
+                  <option value="deepgram">
+                    Deepgram Nova-3 ({providerStatus?.deepgramConfigured ? 'Ready' : 'Not set'})
+                  </option>
+                  <option value="assemblyai">
+                    AssemblyAI 3.7 ({providerStatus?.assemblyaiConfigured ? 'Ready' : 'Needs ASSEMBLYAI_API_KEY'})
+                  </option>
+                </select>
+                {sttProvider === 'assemblyai' && !providerStatus?.assemblyaiConfigured && (
+                  <p className="text-[11px] text-amber-700">
+                    Add <span className="font-mono">ASSEMBLYAI_API_KEY</span> in Settings &rarr; Secrets to enable AssemblyAI; Deepgram stays active as fallback until then.
+                  </p>
+                )}
+              </div>
+
               <div className="space-y-1.5">
                 <label
                   htmlFor="dialer-stt-language"

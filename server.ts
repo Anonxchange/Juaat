@@ -850,6 +850,10 @@ function getDeepgramApiKey(): string {
   return stripWrappingQuotes(process.env.DEEPGRAM_API_KEY || '');
 }
 
+function getAssemblyAiApiKey(): string {
+  return stripWrappingQuotes(process.env.ASSEMBLYAI_API_KEY || '');
+}
+
 async function diagnoseSignalWireAuthError(
   sw: ReturnType<typeof getSignalWireConfig>,
   rawErrText: string,
@@ -1477,6 +1481,7 @@ function getProviderStatus(baseUrlOverride?: string, requestedProvider?: Telepho
     activeVoiceProvider,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     deepgramConfigured: Boolean(getDeepgramApiKey()),
+    assemblyaiConfigured: Boolean(getAssemblyAiApiKey()),
     speechToSpeechAvailable: hasEleven,
     rvcConfigured: getRvcConfig().configured,
     seedVcConfigured: getRvcConfig().configured,
@@ -2665,6 +2670,19 @@ interface BrowserLiveSession {
   dgKeyterms: string[];
   dgLanguage: string;
   dgPttMode: boolean;
+  sttProvider: 'deepgram' | 'assemblyai';
+  aaiWs: WebSocket | null;
+  aaiConnecting: boolean;
+  aaiReady: boolean;
+  aaiDisabled: boolean;
+  aaiFatalError: boolean;
+  aaiModelIndex: number;
+  aaiActiveModel: string;
+  aaiReconnectAttempts: number;
+  aaiReconnectTimer: ReturnType<typeof setTimeout> | null;
+  aaiKeepAliveTimer: ReturnType<typeof setInterval> | null;
+  aaiSpokenTurnOrders: Set<number>;
+  aaiTurnActive: boolean;
   cartesiaBridge: CartesiaLiveBridge | null;
   elevenLabsBridge: ElevenLabsLiveBridge | null;
   deepgramAuraBridge: DeepgramAuraLiveBridge | null;
@@ -12381,6 +12399,30 @@ export class ErrorOverlay {}
             .trim()
             .slice(0, 16) || 'multi',
         dgPttMode: reqUrl.searchParams.get('micControlMode') === 'ptt',
+        sttProvider: (() => {
+          const requested = (
+            reqUrl.searchParams.get('sttProvider') ||
+            process.env.STT_PROVIDER ||
+            ''
+          )
+            .trim()
+            .toLowerCase();
+          if (requested === 'assemblyai') return 'assemblyai';
+          if (requested === 'deepgram') return 'deepgram';
+          return !getDeepgramApiKey() && getAssemblyAiApiKey() ? 'assemblyai' : 'deepgram';
+        })(),
+        aaiWs: null,
+        aaiConnecting: false,
+        aaiReady: false,
+        aaiDisabled: false,
+        aaiFatalError: false,
+        aaiModelIndex: 0,
+        aaiActiveModel: 'assemblyai-stt-3-7-realtime-agent',
+        aaiReconnectAttempts: 0,
+        aaiReconnectTimer: null,
+        aaiKeepAliveTimer: null,
+        aaiSpokenTurnOrders: new Set<number>(),
+        aaiTurnActive: false,
         cartesiaBridge:
           process.env.CARTESIA_API_KEY ? createCartesiaLiveBridge() : null,
         elevenLabsBridge:
@@ -13581,8 +13623,323 @@ export class ErrorOverlay {}
         });
       };
 
+      const closeAssemblyAiLiveStt = () => {
+        if (sessionObj.aaiReconnectTimer) {
+          clearTimeout(sessionObj.aaiReconnectTimer);
+          sessionObj.aaiReconnectTimer = null;
+        }
+        if (sessionObj.aaiKeepAliveTimer) {
+          clearInterval(sessionObj.aaiKeepAliveTimer);
+          sessionObj.aaiKeepAliveTimer = null;
+        }
+        if (sessionObj.dgFlushTimer) {
+          clearTimeout(sessionObj.dgFlushTimer);
+          sessionObj.dgFlushTimer = null;
+        }
+        if (sessionObj.dgFinalWaitTimer) {
+          clearTimeout(sessionObj.dgFinalWaitTimer);
+          sessionObj.dgFinalWaitTimer = null;
+        }
+        sessionObj.aaiConnecting = false;
+        sessionObj.aaiReady = false;
+        sessionObj.aaiTurnActive = false;
+        sessionObj.aaiSpokenTurnOrders.clear();
+        sessionObj.dgPendingPcmQueue = [];
+        dgOutBuf = Buffer.alloc(0);
+        sessionObj.dgFinalBuffer = '';
+        sessionObj.dgFinalizePending = false;
+        sessionObj.dgAudioSinceFlush = false;
+        sessionObj.dgLastAudioSentAt = 0;
+        sessionObj.latestInterimText = '';
+        if (sessionObj.aaiWs) {
+          const oldAai = sessionObj.aaiWs;
+          sessionObj.aaiWs = null;
+          try {
+            if (oldAai.readyState === WebSocket.OPEN) {
+              oldAai.send(JSON.stringify({ type: 'Terminate' }));
+            }
+            oldAai.close();
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      const markAaiTurnSpoken = (turnOrder: number | null) => {
+        if (typeof turnOrder !== 'number') return;
+        sessionObj.aaiSpokenTurnOrders.add(turnOrder);
+        if (sessionObj.aaiSpokenTurnOrders.size > 50) {
+          const oldest = sessionObj.aaiSpokenTurnOrders.values().next().value;
+          if (typeof oldest === 'number') sessionObj.aaiSpokenTurnOrders.delete(oldest);
+        }
+      };
+
+      const ensureAssemblyAiLiveStt = () => {
+        const aaiKey = getAssemblyAiApiKey();
+        if (
+          !aaiKey ||
+          sessionObj.aaiDisabled ||
+          sessionObj.aaiFatalError ||
+          sessionObj.closed ||
+          sessionObj.engine !== 'streaming-stt-tts' ||
+          sessionObj.aaiWs ||
+          sessionObj.aaiConnecting
+        ) {
+          return;
+        }
+        if (sessionObj.aaiReconnectTimer) {
+          clearTimeout(sessionObj.aaiReconnectTimer);
+          sessionObj.aaiReconnectTimer = null;
+        }
+        const aaiModels = [
+          'assemblyai-stt-3-7-realtime-agent',
+          'assemblyai-stt-3-7-realtime',
+          '',
+        ] as const;
+        const selectedModel = aaiModels[Math.min(sessionObj.aaiModelIndex, aaiModels.length - 1)];
+        sessionObj.aaiActiveModel = selectedModel || 'default';
+        const query = new URLSearchParams();
+        query.set('sample_rate', '16000');
+        query.set('encoding', 'pcm_s16le');
+        query.set('format_turns', 'false');
+        if (selectedModel) {
+          query.set('speech_model', selectedModel);
+        }
+        if (sessionObj.dgKeyterms.length > 0) {
+          query.set('keyterms_prompt', JSON.stringify(sessionObj.dgKeyterms.slice(0, 100)));
+        }
+        const aaiUrl = `wss://streaming.assemblyai.com/v3/ws?${query.toString()}`;
+        sessionObj.aaiConnecting = true;
+        // AssemblyAI v3 requires the raw API key in Authorization header (no Bearer prefix)
+        const aaiSocket = new WebSocket(aaiUrl, {
+          headers: { Authorization: aaiKey },
+        });
+        sessionObj.aaiWs = aaiSocket;
+        let openedOnce = false;
+        let openedAt = 0;
+        let receivedApiError = false;
+        let fatalAuthError = false;
+        const aaiKeepAliveSilence = Buffer.alloc(DG_FLUX_CHUNK_BYTES); // 80ms @ 16kHz PCM16 silence
+
+        aaiSocket.on('open', () => {
+          if (
+            sessionObj.closed ||
+            sessionObj.engine !== 'streaming-stt-tts' ||
+            sessionObj.aaiWs !== aaiSocket
+          ) {
+            try {
+              aaiSocket.close();
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          openedOnce = true;
+          openedAt = Date.now();
+          sessionObj.aaiConnecting = false;
+          sessionObj.aaiReady = true;
+          sessionObj.aaiReconnectAttempts = 0;
+          sessionObj.aaiTurnActive = false;
+          sessionObj.aaiSpokenTurnOrders.clear();
+          sessionObj.dgLastAudioSentAt = Date.now();
+          if (sessionObj.aaiKeepAliveTimer) clearInterval(sessionObj.aaiKeepAliveTimer);
+          sessionObj.aaiKeepAliveTimer = setInterval(() => {
+            if (aaiSocket.readyState === WebSocket.OPEN) {
+              try {
+                if (Date.now() - sessionObj.dgLastAudioSentAt >= 2500) {
+                  aaiSocket.send(aaiKeepAliveSilence);
+                  sessionObj.dgLastAudioSentAt = Date.now();
+                }
+              } catch {
+                // ignore keepalive error
+              }
+            }
+          }, 2500);
+          safeSend({
+            type: 'stt_ready',
+            provider: 'assemblyai',
+            sttProvider: 'assemblyai',
+            assemblyaiModel: sessionObj.aaiActiveModel,
+          });
+          while (sessionObj.dgPendingPcmQueue.length > 0 && aaiSocket.readyState === WebSocket.OPEN) {
+            const qBuf = sessionObj.dgPendingPcmQueue.shift();
+            if (qBuf && qBuf.length > 0) {
+              dgOutBuf = dgOutBuf.length === 0 ? qBuf : Buffer.concat([dgOutBuf, qBuf]);
+              while (dgOutBuf.length >= DG_FLUX_CHUNK_BYTES) {
+                const packet = dgOutBuf.subarray(0, DG_FLUX_CHUNK_BYTES);
+                dgOutBuf = dgOutBuf.subarray(DG_FLUX_CHUNK_BYTES);
+                aaiSocket.send(packet);
+                sessionObj.dgLastAudioSentAt = Date.now();
+              }
+            }
+          }
+        });
+
+        aaiSocket.on('message', (data) => {
+          if (sessionObj.closed || sessionObj.aaiWs !== aaiSocket) return;
+          try {
+            const msg = JSON.parse(data.toString()) as {
+              type?: string;
+              turn_order?: number;
+              end_of_turn?: boolean;
+              transcript?: string;
+              error?: string;
+              message?: string;
+            };
+            if (msg.type === 'Error') {
+              receivedApiError = true;
+              const errMsg = String(msg.error || msg.message || '');
+              console.warn(`AssemblyAI Live STT (${sessionObj.aaiActiveModel}) error frame:`, errMsg);
+              if (/unauthor|invalid api|forbidden|401|403/i.test(errMsg)) {
+                fatalAuthError = true;
+              }
+              return;
+            }
+            if (msg.type === 'Begin' || msg.type === 'Termination') {
+              return;
+            }
+            if (msg.type === 'Turn') {
+              const turnOrder = typeof msg.turn_order === 'number' ? msg.turn_order : null;
+              if (turnOrder !== null && sessionObj.aaiSpokenTurnOrders.has(turnOrder)) {
+                return;
+              }
+              const cleanText = sanitizeTranscriptPhrase(msg.transcript || '');
+              if (!msg.end_of_turn) {
+                sessionObj.aaiTurnActive = Boolean(cleanText);
+                sessionObj.latestInterimText = cleanText;
+                const preview = [sessionObj.dgFinalBuffer, cleanText]
+                  .filter(Boolean)
+                  .join(' ')
+                  .trim();
+                safeSend({ type: 'interim_transcript', text: preview });
+                return;
+              }
+
+              sessionObj.aaiTurnActive = false;
+              sessionObj.latestInterimText = '';
+              if (cleanText) {
+                sessionObj.dgFinalBuffer = sessionObj.dgFinalBuffer
+                  ? mergeTranscriptChunk(sessionObj.dgFinalBuffer, cleanText)
+                  : cleanText;
+              }
+
+              if (turnOrder !== null) {
+                markAaiTurnSpoken(turnOrder);
+              }
+
+              if (sessionObj.dgPttMode && !sessionObj.dgFinalizePending && !sessionObj.dgFinalWaitTimer) {
+                safeSend({ type: 'interim_transcript', text: sessionObj.dgFinalBuffer });
+                return;
+              }
+
+              flushDeepgramBuffer(false);
+            }
+          } catch {
+            // ignore malformed AssemblyAI JSON
+          }
+        });
+
+        aaiSocket.on('error', (err) => {
+          console.warn(`AssemblyAI Live STT (${sessionObj.aaiActiveModel}) error:`, err.message);
+          if (/\b(401|403)\b/.test(err.message)) {
+            fatalAuthError = true;
+          }
+        });
+
+        aaiSocket.on('close', () => {
+          if (sessionObj.aaiKeepAliveTimer) {
+            clearInterval(sessionObj.aaiKeepAliveTimer);
+            sessionObj.aaiKeepAliveTimer = null;
+          }
+          if (sessionObj.aaiWs !== aaiSocket) return;
+          sessionObj.aaiWs = null;
+          sessionObj.aaiConnecting = false;
+          sessionObj.aaiReady = false;
+          if (
+            sessionObj.closed ||
+            sessionObj.engine !== 'streaming-stt-tts' ||
+            sessionObj.sttProvider !== 'assemblyai'
+          ) {
+            return;
+          }
+
+          if (fatalAuthError) {
+            sessionObj.aaiFatalError = true;
+            sessionObj.aaiDisabled = true;
+            if (getDeepgramApiKey() && !sessionObj.dgDisabled) {
+              safeSend({
+                type: 'engine_notice',
+                message: 'AssemblyAI authentication failed (check ASSEMBLYAI_API_KEY). Switching to Deepgram Nova-3.',
+              });
+              ensureDeepgramLiveStt();
+            } else if (process.env.GEMINI_API_KEY) {
+              safeSend({
+                type: 'engine_notice',
+                message: 'AssemblyAI authentication failed (check ASSEMBLYAI_API_KEY). Switching to Gemini Live STT.',
+              });
+              void ensureGeminiLiveStt();
+            }
+            return;
+          }
+
+          if ((!openedOnce || receivedApiError) && sessionObj.aaiModelIndex < aaiModels.length - 1) {
+            sessionObj.aaiModelIndex += 1;
+            ensureAssemblyAiLiveStt();
+            return;
+          }
+
+          if (openedOnce && !receivedApiError && openedAt > 0 && Date.now() - openedAt >= 4000) {
+            sessionObj.aaiReconnectAttempts = 0;
+          }
+
+          if (openedOnce && !receivedApiError && sessionObj.aaiReconnectAttempts < 5) {
+            const delayMs = Math.min(2000, 250 * Math.pow(2, sessionObj.aaiReconnectAttempts));
+            sessionObj.aaiReconnectAttempts += 1;
+            sessionObj.aaiReconnectTimer = setTimeout(() => {
+              sessionObj.aaiReconnectTimer = null;
+              ensureAssemblyAiLiveStt();
+            }, delayMs);
+            return;
+          }
+
+          if (sessionObj.aaiModelIndex < aaiModels.length - 1) {
+            sessionObj.aaiModelIndex += 1;
+            sessionObj.aaiReconnectAttempts = 0;
+            ensureAssemblyAiLiveStt();
+            return;
+          }
+
+          sessionObj.aaiDisabled = true;
+          if (getDeepgramApiKey() && !sessionObj.dgDisabled) {
+            safeSend({
+              type: 'engine_notice',
+              message:
+                'Could not sustain AssemblyAI streaming WS (check ASSEMBLYAI_API_KEY). Switching to Deepgram Nova-3 automatically.',
+            });
+            ensureDeepgramLiveStt();
+          } else if (process.env.GEMINI_API_KEY) {
+            safeSend({
+              type: 'engine_notice',
+              message:
+                'Could not sustain AssemblyAI streaming WS (check ASSEMBLYAI_API_KEY). Falling back to Gemini Live STT automatically.',
+            });
+            void ensureGeminiLiveStt();
+          }
+        });
+      };
+
+      const usingAssemblyAiStt = () =>
+        sessionObj.sttProvider === 'assemblyai' &&
+        Boolean(getAssemblyAiApiKey()) &&
+        !sessionObj.aaiDisabled;
+
+      const usingDeepgramStt = () =>
+        !usingAssemblyAiStt() && Boolean(getDeepgramApiKey()) && !sessionObj.dgDisabled;
+
       const ensureLiveStt = () => {
-        if (getDeepgramApiKey() && !sessionObj.dgDisabled) {
+        if (usingAssemblyAiStt()) {
+          ensureAssemblyAiLiveStt();
+        } else if (usingDeepgramStt()) {
           ensureDeepgramLiveStt();
         } else {
           void ensureGeminiLiveStt();
@@ -13590,6 +13947,7 @@ export class ErrorOverlay {}
       };
 
       const closeLiveStt = (clearPendingAudio = true) => {
+        closeAssemblyAiLiveStt();
         closeDeepgramLiveStt();
         closeGeminiLiveStt(clearPendingAudio);
       };
@@ -13938,6 +14296,8 @@ export class ErrorOverlay {}
         type: 'ready',
         engine: sessionObj.engine,
         deepgramConfigured: Boolean(getDeepgramApiKey()),
+        assemblyaiConfigured: Boolean(getAssemblyAiApiKey()),
+        sttProvider: sessionObj.sttProvider,
         speechToSpeechAvailable: Boolean(process.env.ELEVENLABS_API_KEY),
         rvcConfigured: getRvcConfig().configured,
         seedVcConfigured: getRvcConfig().configured,
@@ -13997,7 +14357,8 @@ export class ErrorOverlay {}
         }
 
         if (kind === 'mic_pcm16' && sessionObj.engine === 'streaming-stt-tts') {
-          if (getDeepgramApiKey() && !sessionObj.dgDisabled) {
+          if (usingAssemblyAiStt() || usingDeepgramStt()) {
+            const activeIsAai = usingAssemblyAiStt();
             if (
               !isKeepClockSilence &&
               frameRms >= 0.006 &&
@@ -14021,7 +14382,7 @@ export class ErrorOverlay {}
                 if (norm) {
                   sessionObj.dgWaitSpokenWords = norm.split(' ').filter(Boolean);
                   sessionObj.dgWaitSpokenAt = Date.now();
-                  if (sessionObj.dgTier === 'flux') {
+                  if (!activeIsAai && sessionObj.dgTier === 'flux') {
                     sessionObj.dgTurnConsumedNorm = normalizeTranscriptWords(
                       sessionObj.dgTurnConsumedNorm
                         ? `${sessionObj.dgTurnConsumedNorm} ${norm}`
@@ -14030,22 +14391,26 @@ export class ErrorOverlay {}
                   }
                 }
                 sessionObj.dgFinalBuffer = pendingCombined;
-                // Do not blacklist dgFluxTurnIndex here — new speech may already belong to the next turn
                 flushDeepgramBuffer(false, null);
               }
             }
-            if (!sessionObj.dgWs && !sessionObj.dgConnecting && !sessionObj.dgReconnectTimer) {
+            if (activeIsAai) {
+              if (!sessionObj.aaiWs && !sessionObj.aaiConnecting && !sessionObj.aaiReconnectTimer) {
+                ensureAssemblyAiLiveStt();
+              }
+            } else if (!sessionObj.dgWs && !sessionObj.dgConnecting && !sessionObj.dgReconnectTimer) {
               ensureDeepgramLiveStt();
             }
             if (!isKeepClockSilence) {
               sessionObj.dgAudioSinceFlush = true;
             }
-            if (sessionObj.dgWs && sessionObj.dgWs.readyState === WebSocket.OPEN) {
+            const activeSttWs = activeIsAai ? sessionObj.aaiWs : sessionObj.dgWs;
+            if (activeSttWs && activeSttWs.readyState === WebSocket.OPEN) {
               dgOutBuf = dgOutBuf.length === 0 ? pcmBuf : Buffer.concat([dgOutBuf, pcmBuf]);
               while (dgOutBuf.length >= DG_FLUX_CHUNK_BYTES) {
                 const packet = dgOutBuf.subarray(0, DG_FLUX_CHUNK_BYTES);
                 dgOutBuf = dgOutBuf.subarray(DG_FLUX_CHUNK_BYTES);
-                sessionObj.dgWs.send(packet);
+                activeSttWs.send(packet);
                 sessionObj.dgLastAudioSentAt = Date.now();
               }
             } else {
@@ -14138,6 +14503,7 @@ export class ErrorOverlay {}
             f0Condition?: boolean;
             keyterms?: string[];
             sttLanguage?: string;
+            sttProvider?: 'deepgram' | 'assemblyai';
             active?: boolean;
             pcm16Base64?: string;
             wavBase64?: string;
@@ -14160,6 +14526,7 @@ export class ErrorOverlay {}
             sessionObj.dgPendingPcmQueue = [];
             dgOutBuf = Buffer.alloc(0);
             sessionObj.dgFluxTurnActive = false;
+            sessionObj.aaiTurnActive = false;
             sessionObj.dgTurnConsumedNorm = '';
             sessionObj.dgTurnLastTranscript = '';
             sessionObj.dgFinalizePending = false;
@@ -14205,6 +14572,13 @@ export class ErrorOverlay {}
             if (typeof msg.f0Condition === 'boolean') {
               sessionObj.rvcF0Condition = msg.f0Condition;
             }
+            let sttProviderChanged = false;
+            if (msg.sttProvider === 'deepgram' || msg.sttProvider === 'assemblyai') {
+              if (msg.sttProvider !== sessionObj.sttProvider) {
+                sessionObj.sttProvider = msg.sttProvider;
+                sttProviderChanged = true;
+              }
+            }
             let sttLangChanged = false;
             if (typeof msg.sttLanguage === 'string' && msg.sttLanguage.trim()) {
               const nextLang = msg.sttLanguage.trim().slice(0, 16);
@@ -14248,6 +14622,7 @@ export class ErrorOverlay {}
               if (
                 keytermsChanged &&
                 !sttLangChanged &&
+                !sttProviderChanged &&
                 sessionObj.engine === 'streaming-stt-tts' &&
                 sessionObj.dgWs?.readyState === WebSocket.OPEN &&
                 sessionObj.dgTier === 'flux'
@@ -14261,22 +14636,47 @@ export class ErrorOverlay {}
                 }
               }
             }
-            if (
+            if (sessionObj.engine === 'streaming-stt-tts' && sttProviderChanged) {
+              if (sessionObj.sttProvider === 'assemblyai' && !getAssemblyAiApiKey()) {
+                safeSend({
+                  type: 'engine_notice',
+                  message: 'ASSEMBLYAI_API_KEY is not set in Secrets yet. Staying on Deepgram Nova-3.',
+                });
+              }
+              sessionObj.dgDisabled = false;
+              sessionObj.dgFatalError = false;
+              sessionObj.aaiDisabled = false;
+              sessionObj.aaiFatalError = false;
+              sessionObj.dgModelIndex = 0;
+              sessionObj.aaiModelIndex = 0;
+              closeAssemblyAiLiveStt();
+              closeDeepgramLiveStt();
+              ensureLiveStt();
+            } else if (
+              usingAssemblyAiStt() &&
+              (pttModeChanged || (keytermsChanged && sessionObj.aaiWs?.readyState === WebSocket.OPEN)) &&
+              sessionObj.engine === 'streaming-stt-tts'
+            ) {
+              sessionObj.aaiModelIndex = 0;
+              closeAssemblyAiLiveStt();
+              ensureAssemblyAiLiveStt();
+            } else if (
               (sttLangChanged ||
                 pttModeChanged ||
                 (keytermsChanged &&
                   sessionObj.dgTier !== 'flux' &&
                   sessionObj.dgWs?.readyState === WebSocket.OPEN)) &&
               sessionObj.engine === 'streaming-stt-tts' &&
-              !sessionObj.dgDisabled
+              usingDeepgramStt()
             ) {
               sessionObj.dgModelIndex = 0;
               closeDeepgramLiveStt();
               ensureDeepgramLiveStt();
             }
-            if (sttLangChanged || keytermsChanged) {
+            if (sttProviderChanged || sttLangChanged || keytermsChanged) {
               safeSend({
                 type: 'stt_reconfigured',
+                sttProvider: sessionObj.sttProvider,
                 sttLanguage: sessionObj.dgLanguage,
                 keytermCount: sessionObj.dgKeyterms.length,
               });
@@ -14450,20 +14850,21 @@ export class ErrorOverlay {}
             }
             if (
               sessionObj.engine === 'streaming-stt-tts' &&
-              getDeepgramApiKey() &&
-              !sessionObj.dgDisabled
+              (usingAssemblyAiStt() || usingDeepgramStt())
             ) {
+              const activeIsAai = usingAssemblyAiStt();
               if (sessionObj.dgFlushTimer) {
                 clearTimeout(sessionObj.dgFlushTimer);
                 sessionObj.dgFlushTimer = null;
               }
               const finalizedReady = Boolean(sessionObj.dgFinalBuffer.trim());
               const hasInterim = Boolean(sessionObj.latestInterimText.trim());
+              const activeTurnOpen = activeIsAai ? sessionObj.aaiTurnActive : sessionObj.dgFluxTurnActive;
               if (
                 !sessionObj.dgAudioSinceFlush &&
                 !finalizedReady &&
                 !hasInterim &&
-                !sessionObj.dgFluxTurnActive
+                !activeTurnOpen
               ) {
                 sessionObj.cartesiaBridge?.finishActiveContext();
                 flushTwilioStreamTail(sessionObj.callSid);
@@ -14472,7 +14873,7 @@ export class ErrorOverlay {}
               if (
                 finalizedReady &&
                 !hasInterim &&
-                !sessionObj.dgFluxTurnActive &&
+                !activeTurnOpen &&
                 !sessionObj.dgAudioSinceFlush
               ) {
                 flushDeepgramBuffer(false);
@@ -14481,20 +14882,23 @@ export class ErrorOverlay {}
               sessionObj.dgFinalizePending = true;
               const hadAudio = sessionObj.dgAudioSinceFlush;
               sessionObj.dgAudioSinceFlush = false;
-              if (sessionObj.dgWs && sessionObj.dgWs.readyState === WebSocket.OPEN) {
+              const activeSttWs = activeIsAai ? sessionObj.aaiWs : sessionObj.dgWs;
+              if (activeSttWs && activeSttWs.readyState === WebSocket.OPEN) {
                 try {
                   // Flush any remaining sub-80ms PCM bytes first so the final syllable is never clipped
                   if (dgOutBuf.length > 0) {
-                    sessionObj.dgWs.send(dgOutBuf);
+                    activeSttWs.send(dgOutBuf);
                     dgOutBuf = Buffer.alloc(0);
                     sessionObj.dgLastAudioSentAt = Date.now();
                   }
-                  if (sessionObj.dgTier === 'flux') {
+                  if (activeIsAai) {
+                    activeSttWs.send(JSON.stringify({ type: 'ForceEndpoint' }));
+                  } else if (sessionObj.dgTier === 'flux') {
                     if (sessionObj.dgFluxTurnActive || finalizedReady || hasInterim || hadAudio) {
-                      sessionObj.dgWs.send(JSON.stringify({ type: 'ForceEndTurn' }));
+                      activeSttWs.send(JSON.stringify({ type: 'ForceEndTurn' }));
                     }
                   } else {
-                    sessionObj.dgWs.send(JSON.stringify({ type: 'Finalize' }));
+                    activeSttWs.send(JSON.stringify({ type: 'Finalize' }));
                   }
                 } catch {
                   // ignore

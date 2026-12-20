@@ -324,6 +324,7 @@ export interface ProviderStatus {
   activeVoiceProvider: VoiceProvider;
   geminiConfigured: boolean;
   deepgramConfigured?: boolean;
+  assemblyaiConfigured?: boolean;
   speechToSpeechAvailable?: boolean;
   rvcConfigured?: boolean;
   seedVcConfigured?: boolean;

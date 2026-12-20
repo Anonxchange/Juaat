@@ -319,9 +319,15 @@ export function StackCostPanel({
           <div className="pt-2 border-t border-slate-100 space-y-2">
             <div className="space-y-1.5">
               <p className="text-xs text-slate-600">
-                Streaming STT:{' '}
+                Streaming STT (Deepgram):{' '}
                 <span className="font-medium text-slate-900">
-                  {providerStatus?.deepgramConfigured ? 'Ready (~150ms)' : 'Not set'}
+                  {providerStatus?.deepgramConfigured ? 'Ready (~150–300ms)' : 'Not set'}
+                </span>
+              </p>
+              <p className="text-xs text-slate-600">
+                Streaming STT (AssemblyAI):{' '}
+                <span className="font-medium text-slate-900">
+                  {providerStatus?.assemblyaiConfigured ? 'Ready (~250–300ms)' : 'Not set'}
                 </span>
               </p>
               {providerStatus?.deepgramConfigured && onVerifyDeepgram && (
