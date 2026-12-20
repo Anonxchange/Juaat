@@ -1413,12 +1413,10 @@ function getProviderStatus(baseUrlOverride?: string, requestedProvider?: Telepho
   let activeVoiceProvider: string = 'gemini-voice-design';
   if (preferredVoice === 'fish-audio' && hasFish) activeVoiceProvider = 'fish-audio';
   else if (preferredVoice === 'cartesia' && hasCartesia) activeVoiceProvider = 'cartesia';
-  else if (preferredVoice === 'elevenlabs' && hasEleven) activeVoiceProvider = 'elevenlabs';
   else if (preferredVoice === 'self-hosted' && hasSelfHosted) activeVoiceProvider = 'self-hosted';
   else if (hasFish) activeVoiceProvider = 'fish-audio';
   else if (hasCartesia) activeVoiceProvider = 'cartesia';
   else if (hasSelfHosted) activeVoiceProvider = 'self-hosted';
-  else if (hasEleven) activeVoiceProvider = 'elevenlabs';
 
   const candidateBaseUrls = [
     baseUrlOverride,
@@ -1475,7 +1473,7 @@ function getProviderStatus(baseUrlOverride?: string, requestedProvider?: Telepho
     selectedTelephonyProvider,
     activeTelephonyProvider,
     fromNumber: numberForCarrier(activeTelephonyProvider) || numberForCarrier(selectedTelephonyProvider),
-    voiceCloneConfigured: hasFish || hasCartesia || hasEleven || hasSelfHosted,
+    voiceCloneConfigured: hasFish || hasCartesia || hasSelfHosted,
     activeVoiceProvider,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     deepgramConfigured: Boolean(getDeepgramApiKey()),
@@ -6290,110 +6288,133 @@ async function startServer() {
   }> {
     const { audioBuffer, safeMime, uploadFileName, voiceName, transcript } = params;
     const status = getProviderStatus();
-    let voiceProvider = 'gemini-voice-design';
-    let voiceId = `gemini-${crypto.randomBytes(4).toString('hex')}`;
+    const hasFish = Boolean(process.env.FISH_AUDIO_API_KEY);
+    const hasCartesia = Boolean(process.env.CARTESIA_API_KEY);
+    const hasSelfHosted = Boolean(process.env.SELF_HOSTED_TTS_URL);
+    const preferredVoice = (process.env.VOICE_CLONE_PROVIDER || '').toLowerCase();
 
-    if (status.activeVoiceProvider === 'fish-audio' && process.env.FISH_AUDIO_API_KEY) {
-      const form = new FormData();
-      form.append('title', voiceName);
-      form.append('type', 'tts');
-      form.append('train_mode', 'fast');
-      form.append('visibility', 'private');
-      form.append('voices', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
-      if (transcript) form.append('texts', transcript);
-
-      const cloneResp = await fetch('https://api.fish.audio/model', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${process.env.FISH_AUDIO_API_KEY}` },
-        body: form,
-      });
-      if (!cloneResp.ok) {
-        const errMsg = await cloneResp.text();
-        throw new Error(`Fish Audio cloning error: ${errMsg}`);
-      }
-      const cloneJson = (await cloneResp.json()) as { _id?: string; id?: string };
-      const returnedId = cloneJson._id || cloneJson.id || '';
-      if (!returnedId) {
-        throw new Error('Fish Audio did not return a cloned voice ID.');
-      }
-      return { voiceProvider: 'fish-audio', voiceId: returnedId, cloned: true };
-    }
-
-    if (status.activeVoiceProvider === 'cartesia' && process.env.CARTESIA_API_KEY) {
-      const form = new FormData();
-      form.append('name', voiceName);
-      form.append('language', 'en');
-      form.append('mode', 'similarity');
-      form.append('clip', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
-
-      const cloneResp = await fetch('https://api.cartesia.ai/voices/clone', {
-        method: 'POST',
-        headers: {
-          'X-API-Key': stripWrappingQuotes(process.env.CARTESIA_API_KEY),
-          'Cartesia-Version': '2024-11-13',
-        },
-        body: form,
-      });
-      if (!cloneResp.ok) {
-        const errMsg = await cloneResp.text();
-        throw new Error(`Cartesia cloning error: ${errMsg}`);
-      }
-      const cloneJson = (await cloneResp.json()) as { id?: string };
-      if (!cloneJson.id) {
-        throw new Error('Cartesia did not return a cloned voice ID.');
-      }
-      return { voiceProvider: 'cartesia', voiceId: cloneJson.id, cloned: true };
-    }
-
-    if (status.activeVoiceProvider === 'elevenlabs' && process.env.ELEVENLABS_API_KEY) {
-      const form = new FormData();
-      form.append('name', voiceName);
-      form.append('files', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
-
-      const cloneResp = await fetch('https://api.elevenlabs.io/v1/voices/add', {
-        method: 'POST',
-        headers: { 'xi-api-key': stripWrappingQuotes(process.env.ELEVENLABS_API_KEY) },
-        body: form,
-      });
-      if (!cloneResp.ok) {
-        const errMsg = await cloneResp.text();
-        throw new Error(`ElevenLabs cloning error: ${errMsg}`);
-      }
-      const cloneJson = (await cloneResp.json()) as { voice_id?: string };
-      if (!cloneJson.voice_id) {
-        throw new Error('ElevenLabs did not return a cloned voice ID.');
-      }
-      return { voiceProvider: 'elevenlabs', voiceId: cloneJson.voice_id, cloned: true };
-    }
-
-    if (status.activeVoiceProvider === 'self-hosted' && process.env.SELF_HOSTED_TTS_URL) {
-      const urlCheck = validateOutboundWorkerUrl(process.env.SELF_HOSTED_TTS_URL, ['https:', 'http:']);
-      if (!urlCheck.ok) {
-        throw new Error(urlCheck.error || 'Self-hosted TTS URL is not allowed.');
-      }
-      const targetUrl = new URL('/clone', urlCheck.url).toString();
-      const form = new FormData();
-      form.append('name', voiceName);
-      form.append('audio', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
-      const cloneResp = await fetch(targetUrl, { method: 'POST', body: form });
-      if (!cloneResp.ok) {
-        const errMsg = await cloneResp.text();
-        throw new Error(`Self-hosted TTS cloning error: ${errMsg}`);
-      }
-      const cloneJson = (await cloneResp.json()) as { voice_id?: string };
-      if (!cloneJson.voice_id) {
-        throw new Error('Self-hosted TTS worker did not return a cloned voice ID.');
-      }
-      return { voiceProvider: 'self-hosted', voiceId: cloneJson.voice_id, cloned: true };
-    }
-
-    return {
-      voiceProvider,
-      voiceId,
-      cloned: false,
-      warning:
-        'No voice cloning engine (ElevenLabs, Cartesia, Fish Audio, or self-hosted TTS worker) is configured on this server yet, so calls will use a preset voice matched to your sample instead of your exact cloned voice.',
+    const cloneOrder: Array<'fish-audio' | 'cartesia' | 'self-hosted'> = [];
+    const pushIfAvailable = (provider: 'fish-audio' | 'cartesia' | 'self-hosted') => {
+      if (cloneOrder.includes(provider)) return;
+      if (provider === 'fish-audio' && hasFish) cloneOrder.push(provider);
+      if (provider === 'cartesia' && hasCartesia) cloneOrder.push(provider);
+      if (provider === 'self-hosted' && hasSelfHosted) cloneOrder.push(provider);
     };
+
+    if (
+      preferredVoice === 'fish-audio' ||
+      preferredVoice === 'cartesia' ||
+      preferredVoice === 'self-hosted'
+    ) {
+      pushIfAvailable(preferredVoice);
+    }
+    if (
+      status.activeVoiceProvider === 'fish-audio' ||
+      status.activeVoiceProvider === 'cartesia' ||
+      status.activeVoiceProvider === 'self-hosted'
+    ) {
+      pushIfAvailable(status.activeVoiceProvider);
+    }
+    pushIfAvailable('fish-audio');
+    pushIfAvailable('cartesia');
+    pushIfAvailable('self-hosted');
+
+    if (cloneOrder.length === 0) {
+      return {
+        voiceProvider: 'gemini-voice-design',
+        voiceId: `gemini-${crypto.randomBytes(4).toString('hex')}`,
+        cloned: false,
+        warning:
+          'No voice cloning engine (Fish Audio, Cartesia, or self-hosted TTS worker) is configured on this server yet, so calls will use a preset voice matched to your sample instead of your exact cloned voice.',
+      };
+    }
+
+    const errors: string[] = [];
+    for (const provider of cloneOrder) {
+      try {
+        if (provider === 'fish-audio') {
+          const form = new FormData();
+          form.append('title', voiceName);
+          form.append('type', 'tts');
+          form.append('train_mode', 'fast');
+          form.append('visibility', 'private');
+          form.append('voices', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
+          if (transcript) form.append('texts', transcript);
+
+          const cloneResp = await fetch('https://api.fish.audio/model', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${stripWrappingQuotes(process.env.FISH_AUDIO_API_KEY!)}`,
+            },
+            body: form,
+          });
+          if (!cloneResp.ok) {
+            const errMsg = await cloneResp.text();
+            throw new Error(`Fish Audio cloning error: ${errMsg}`);
+          }
+          const cloneJson = (await cloneResp.json()) as { _id?: string; id?: string };
+          const returnedId = cloneJson._id || cloneJson.id || '';
+          if (!returnedId) {
+            throw new Error('Fish Audio did not return a cloned voice ID.');
+          }
+          return { voiceProvider: 'fish-audio', voiceId: returnedId, cloned: true };
+        }
+
+        if (provider === 'cartesia') {
+          const form = new FormData();
+          form.append('name', voiceName);
+          form.append('language', 'en');
+          form.append('mode', 'similarity');
+          form.append('clip', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
+
+          const cloneResp = await fetch('https://api.cartesia.ai/voices/clone', {
+            method: 'POST',
+            headers: {
+              'X-API-Key': stripWrappingQuotes(process.env.CARTESIA_API_KEY!),
+              'Cartesia-Version': '2024-11-13',
+            },
+            body: form,
+          });
+          if (!cloneResp.ok) {
+            const errMsg = await cloneResp.text();
+            throw new Error(`Cartesia cloning error: ${errMsg}`);
+          }
+          const cloneJson = (await cloneResp.json()) as { id?: string };
+          if (!cloneJson.id) {
+            throw new Error('Cartesia did not return a cloned voice ID.');
+          }
+          return { voiceProvider: 'cartesia', voiceId: cloneJson.id, cloned: true };
+        }
+
+        const urlCheck = validateOutboundWorkerUrl(
+          process.env.SELF_HOSTED_TTS_URL!,
+          ['https:', 'http:'],
+        );
+        if (!urlCheck.ok) {
+          throw new Error(urlCheck.error || 'Self-hosted TTS URL is not allowed.');
+        }
+        const targetUrl = new URL('/clone', urlCheck.url).toString();
+        const form = new FormData();
+        form.append('name', voiceName);
+        form.append('audio', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
+        const cloneResp = await fetch(targetUrl, { method: 'POST', body: form });
+        if (!cloneResp.ok) {
+          const errMsg = await cloneResp.text();
+          throw new Error(`Self-hosted TTS cloning error: ${errMsg}`);
+        }
+        const cloneJson = (await cloneResp.json()) as { voice_id?: string };
+        if (!cloneJson.voice_id) {
+          throw new Error('Self-hosted TTS worker did not return a cloned voice ID.');
+        }
+        return { voiceProvider: 'self-hosted', voiceId: cloneJson.voice_id, cloned: true };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : `${provider} cloning failed.`;
+        errors.push(message);
+        console.warn(`Voice clone attempt failed on ${provider}:`, message);
+      }
+    }
+
+    throw new Error(errors.join(' | ') || 'Voice cloning failed on Fish Audio and Cartesia.');
   }
 
   registerSupabaseDataRoutes(app, requireAuth, {
