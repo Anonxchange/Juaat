@@ -23,11 +23,90 @@ export function pickRandomVerificationSentence(): string {
   return VERIFICATION_SENTENCES[idx];
 }
 
+export interface NormalizedVoiceMedia {
+  mimeType: string;
+  ext: string;
+  needsTranscode: boolean;
+}
+
+const VOICE_MIME_MAP: Record<string, NormalizedVoiceMedia> = {
+  'audio/wav': { mimeType: 'audio/wav', ext: 'wav', needsTranscode: false },
+  'audio/x-wav': { mimeType: 'audio/wav', ext: 'wav', needsTranscode: false },
+  'audio/wave': { mimeType: 'audio/wav', ext: 'wav', needsTranscode: false },
+  'audio/vnd.wave': { mimeType: 'audio/wav', ext: 'wav', needsTranscode: false },
+  'audio/mpeg': { mimeType: 'audio/mpeg', ext: 'mp3', needsTranscode: false },
+  'audio/mp3': { mimeType: 'audio/mpeg', ext: 'mp3', needsTranscode: false },
+  'audio/ogg': { mimeType: 'audio/ogg', ext: 'ogg', needsTranscode: false },
+  'audio/webm': { mimeType: 'audio/webm', ext: 'webm', needsTranscode: false },
+  'audio/mp4': { mimeType: 'audio/mp4', ext: 'm4a', needsTranscode: true },
+  'audio/x-m4a': { mimeType: 'audio/mp4', ext: 'm4a', needsTranscode: true },
+  'audio/m4a': { mimeType: 'audio/mp4', ext: 'm4a', needsTranscode: true },
+  'audio/aac': { mimeType: 'audio/aac', ext: 'aac', needsTranscode: true },
+  'audio/x-aac': { mimeType: 'audio/aac', ext: 'aac', needsTranscode: true },
+  'audio/flac': { mimeType: 'audio/flac', ext: 'flac', needsTranscode: true },
+  'audio/x-flac': { mimeType: 'audio/flac', ext: 'flac', needsTranscode: true },
+  'audio/opus': { mimeType: 'audio/opus', ext: 'opus', needsTranscode: true },
+  'audio/amr': { mimeType: 'audio/amr', ext: 'amr', needsTranscode: true },
+  'audio/x-ms-wma': { mimeType: 'audio/x-ms-wma', ext: 'wma', needsTranscode: true },
+  'video/mp4': { mimeType: 'video/mp4', ext: 'mp4', needsTranscode: true },
+  'video/quicktime': { mimeType: 'video/quicktime', ext: 'mov', needsTranscode: true },
+  'video/webm': { mimeType: 'video/webm', ext: 'webm', needsTranscode: true },
+  'video/x-matroska': { mimeType: 'video/x-matroska', ext: 'mkv', needsTranscode: true },
+  'video/mpeg': { mimeType: 'video/mpeg', ext: 'mpeg', needsTranscode: true },
+};
+
+const VOICE_EXT_TO_MIME: Record<string, string> = {
+  wav: 'audio/wav',
+  mp3: 'audio/mpeg',
+  mpga: 'audio/mpeg',
+  mpeg: 'audio/mpeg',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  opus: 'audio/opus',
+  webm: 'audio/webm',
+  mp4: 'video/mp4',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  flac: 'audio/flac',
+  mov: 'video/quicktime',
+  mkv: 'video/x-matroska',
+  wma: 'audio/x-ms-wma',
+  amr: 'audio/amr',
+};
+
+export function normalizeVoiceSampleMime(
+  mimeType?: string,
+  fileName?: string,
+): NormalizedVoiceMedia | null {
+  const cleanMime = (mimeType || '').split(';')[0].trim().toLowerCase();
+  if (cleanMime && VOICE_MIME_MAP[cleanMime]) {
+    return VOICE_MIME_MAP[cleanMime];
+  }
+  const cleanFile = (fileName || '').trim().toLowerCase();
+  const dotIdx = cleanFile.lastIndexOf('.');
+  if (dotIdx >= 0) {
+    const ext = cleanFile.slice(dotIdx + 1).replace(/[^a-z0-9]/g, '');
+    const mappedMime = VOICE_EXT_TO_MIME[ext];
+    if (mappedMime && VOICE_MIME_MAP[mappedMime]) {
+      return VOICE_MIME_MAP[mappedMime];
+    }
+  }
+  if (!cleanMime || cleanMime === 'application/octet-stream') {
+    return null;
+  }
+  return null;
+}
+
 export function extFromMimeType(mimeType: string): string {
+  const normalized = normalizeVoiceSampleMime(mimeType);
+  if (normalized) return normalized.ext;
   const clean = mimeType.split(';')[0].trim().toLowerCase();
   if (clean.includes('wav')) return 'wav';
   if (clean.includes('mpeg') || clean.includes('mp3')) return 'mp3';
   if (clean.includes('ogg')) return 'ogg';
+  if (clean.includes('flac')) return 'flac';
+  if (clean.includes('opus')) return 'opus';
+  if (clean.includes('mov') || clean.includes('quicktime')) return 'mov';
   if (clean.includes('mp4') || clean.includes('m4a') || clean.includes('aac')) return 'm4a';
   return 'webm';
 }

@@ -1,3 +1,8 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import type { WebSocket } from 'ws';
 
 // Build ITU-T G.711 mu-law lookup tables for fast, exact conversion
@@ -429,6 +434,65 @@ export class TwilioStreamPacer {
       clearInterval(this.timer);
       this.timer = null;
     }
+  }
+}
+
+export async function convertUploadedMediaToWav24k(
+  inputBuffer: Buffer,
+  sourceExt: string,
+): Promise<Buffer<ArrayBuffer>> {
+  const safeExt = sourceExt.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 8) || 'bin';
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'relaytone-voice-'));
+  const token = crypto.randomBytes(6).toString('hex');
+  const inputPath = path.join(tempDir, `in-${token}.${safeExt}`);
+  const outputPath = path.join(tempDir, `out-${token}.wav`);
+  try {
+    await fs.writeFile(inputPath, inputBuffer);
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        'ffmpeg',
+        [
+          '-nostdin',
+          '-y',
+          '-v',
+          'error',
+          '-i',
+          inputPath,
+          '-vn',
+          '-ac',
+          '1',
+          '-ar',
+          '24000',
+          '-t',
+          '90',
+          '-c:a',
+          'pcm_s16le',
+          outputPath,
+        ],
+        { timeout: 15_000, maxBuffer: 2 * 1024 * 1024 },
+        (err, _stdout, stderr) => {
+          if (err) {
+            const detail = (stderr || err.message || '').trim().slice(0, 200);
+            reject(
+              new Error(
+                detail.includes('does not contain any stream') || detail.includes('Output file is empty')
+                  ? 'This file does not contain a readable audio track.'
+                  : `Could not extract audio from this file (${detail || 'unsupported codec'}).`,
+              ),
+            );
+            return;
+          }
+          resolve();
+        },
+      );
+    });
+    const outBuf = await fs.readFile(outputPath);
+    if (outBuf.length < 1000) {
+      throw new Error('Extracted audio track was empty or too short. Please use a 10–30 second clear voice clip.');
+    }
+    return Buffer.from(outBuf);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 

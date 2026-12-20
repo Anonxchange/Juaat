@@ -17,8 +17,10 @@ import {
 } from './serverBranding.ts';
 import {
   deletePrivateVoiceFiles,
+  normalizeVoiceSampleMime,
   uploadPrivateVoiceFile,
 } from './serverVoiceVerify.ts';
+import { convertUploadedMediaToWav24k } from './serverAudio.ts';
 import {
   computeSignalWireNumberPriceCents,
   debitUserWallet,
@@ -1154,22 +1156,47 @@ export function registerSupabaseDataRoutes(
         const body = req.body as {
           audioBase64?: string;
           mimeType?: string;
+          fileName?: string;
           voiceName?: string;
           baseVoiceName?: string;
           stylePrompt?: string;
         };
 
-        if (!body.audioBase64 || typeof body.audioBase64 !== 'string') {
-          res.status(400).json({ error: 'Audio sample is required.' });
+        if (!body.audioBase64 || typeof body.audioBase64 !== 'string' || body.audioBase64.length > 14_000_000) {
+          res.status(400).json({ error: 'Audio sample must be provided and smaller than 10 MB.' });
           return;
         }
-        const audioBuffer = Buffer.from(body.audioBase64, 'base64');
+        const normalizedMedia = normalizeVoiceSampleMime(body.mimeType, body.fileName);
+        if (!normalizedMedia) {
+          res.status(400).json({
+            error:
+              'Unsupported file format. Upload MP3, WAV, M4A, MP4, MOV, AAC, OGG, FLAC, WebM, OPUS, WMA, or AMR.',
+          });
+          return;
+        }
+        let audioBuffer = Buffer.from(body.audioBase64, 'base64');
         if (audioBuffer.length < 1000 || audioBuffer.length > 10 * 1024 * 1024) {
           res.status(400).json({ error: 'Audio sample must be between 1 KB and 10 MB.' });
           return;
         }
 
-        const safeMime = (body.mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+        let safeMime = normalizedMedia.mimeType;
+        let transcribeBase64 = body.audioBase64;
+        if (normalizedMedia.needsTranscode) {
+          try {
+            audioBuffer = await convertUploadedMediaToWav24k(audioBuffer, normalizedMedia.ext);
+            safeMime = 'audio/wav';
+            transcribeBase64 = audioBuffer.toString('base64');
+          } catch (transcodeErr) {
+            res.status(422).json({
+              error:
+                transcodeErr instanceof Error
+                  ? transcodeErr.message
+                  : 'Could not extract a readable audio track from this file.',
+            });
+            return;
+          }
+        }
         const voiceName = (body.voiceName || '').trim().slice(0, 80) || 'My Cloned Voice';
         const baseVoiceName = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'].includes(
           String(body.baseVoiceName || ''),
@@ -1259,7 +1286,7 @@ export function registerSupabaseDataRoutes(
 
         let transcript = '';
         try {
-          transcript = (await deps.transcribeAudioWithFallback(safeMime, body.audioBase64)).slice(
+          transcript = (await deps.transcribeAudioWithFallback(safeMime, transcribeBase64)).slice(
             0,
             1800,
           );

@@ -159,3 +159,89 @@ export function uint8ToBase64(bytes: Uint8Array): string {
   }
   return btoa(binary);
 }
+
+export const SUPPORTED_VOICE_ACCEPT = [
+  'audio/*',
+  'video/mp4',
+  'video/quicktime',
+  'video/webm',
+  'video/x-matroska',
+  'video/mpeg',
+  '.wav',
+  '.mp3',
+  '.mp4',
+  '.m4a',
+  '.aac',
+  '.ogg',
+  '.oga',
+  '.opus',
+  '.webm',
+  '.flac',
+  '.mov',
+  '.mkv',
+  '.wma',
+  '.amr',
+  '.mpeg',
+  '.mpga',
+].join(',');
+
+const SUPPORTED_VOICE_EXT_RE =
+  /\.(?:wav|mp3|mpga|mpeg|mp4|m4a|aac|ogg|oga|opus|webm|flac|mov|mkv|wma|amr)$/i;
+
+export function isSupportedVoiceFile(file: File): boolean {
+  const mime = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (
+    mime.startsWith('audio/') ||
+    mime === 'video/mp4' ||
+    mime === 'video/quicktime' ||
+    mime === 'video/webm' ||
+    mime === 'video/x-matroska' ||
+    mime === 'video/mpeg'
+  ) {
+    return true;
+  }
+  return SUPPORTED_VOICE_EXT_RE.test(file.name || '');
+}
+
+export async function extractAudioAsWavBlob(
+  file: Blob,
+  options?: { targetSampleRate?: number; maxDurationSec?: number },
+): Promise<Blob> {
+  const targetSampleRate = options?.targetSampleRate ?? 24000;
+  const maxDurationSec = options?.maxDurationSec ?? 60;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) {
+    throw new Error('Web Audio decoding unavailable.');
+  }
+  const decodeCtx = new AudioCtx();
+  try {
+    const arrayBuffer = await file.arrayBuffer();
+    const decoded = await decodeCtx.decodeAudioData(arrayBuffer.slice(0));
+    if (!decoded || decoded.numberOfChannels === 0 || decoded.duration < 0.5) {
+      throw new Error('This file does not contain enough readable audio.');
+    }
+
+    const durationSec = Math.min(decoded.duration, maxDurationSec);
+    const frameCount = Math.max(1, Math.round(durationSec * targetSampleRate));
+    const offline = new OfflineAudioContext(1, frameCount, targetSampleRate);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offline.destination);
+    source.start(0, 0, durationSec);
+    const rendered = await offline.startRendering();
+
+    const mono = rendered.getChannelData(0);
+    const pcmBytes = new Uint8Array(mono.length * 2);
+    const view = new DataView(pcmBytes.buffer);
+    for (let i = 0; i < mono.length; i++) {
+      const s = Math.max(-1, Math.min(1, mono[i]));
+      view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
+    const wavBytes = encodePcm16BytesAsWav([pcmBytes], targetSampleRate);
+    return new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+  } finally {
+    void decodeCtx.close().catch(() => {});
+  }
+}

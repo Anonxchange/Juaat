@@ -10,6 +10,7 @@ import { GoogleGenAI, Modality, ThinkingLevel, Type, type LiveServerMessage } fr
 import WebSocket, { WebSocketServer } from 'ws';
 import {
   applyMulawEdgeFade,
+  convertUploadedMediaToWav24k,
   isMulawBufferSilent,
   mulawBufferToWav,
   mulawToPcm16Buffer,
@@ -68,7 +69,11 @@ import {
   sanitizeAccentColor,
   validateSubdomainSlug,
 } from './serverBranding.ts';
-import { createSignedVoiceUrl } from './serverVoiceVerify.ts';
+import {
+  createSignedVoiceUrl,
+  extFromMimeType,
+  normalizeVoiceSampleMime,
+} from './serverVoiceVerify.ts';
 import {
   calculateCallIncrementalCostCents,
   calculateSmsCostCents,
@@ -7076,18 +7081,47 @@ async function startServer() {
     requireWorkspaceAccess({ requireApproved: false }),
     async (req: AuthedRequest, res) => {
     try {
-      const { audioBase64, mimeType, voiceName } = req.body as {
+      const { audioBase64, mimeType, fileName, voiceName } = req.body as {
         audioBase64?: string;
         mimeType?: string;
+        fileName?: string;
         voiceName?: string;
       };
-      if (!audioBase64 || typeof audioBase64 !== 'string' || audioBase64.length > 12_000_000) {
-        res.status(400).json({ error: 'Please provide a valid audio sample under 9 MB.' });
+      if (!audioBase64 || typeof audioBase64 !== 'string' || audioBase64.length > 14_000_000) {
+        res.status(400).json({ error: 'Please provide a valid audio or MP4 sample under 10 MB.' });
         return;
       }
-      const baseMime = typeof mimeType === 'string' ? mimeType.split(';')[0].trim().toLowerCase() : '';
-      const safeMime =
-        /^audio\/(wav|mpeg|mp3|webm|ogg|mp4|x-m4a)$/.test(baseMime) ? baseMime : 'audio/webm';
+      const normalizedMedia = normalizeVoiceSampleMime(mimeType, fileName);
+      if (!normalizedMedia) {
+        res.status(400).json({
+          error:
+            'Unsupported file format. Upload MP3, WAV, M4A, MP4, MOV, AAC, OGG, FLAC, WebM, OPUS, WMA, or AMR.',
+        });
+        return;
+      }
+      let audioBuffer = Buffer.from(audioBase64, 'base64');
+      if (audioBuffer.length < 1000 || audioBuffer.length > 10 * 1024 * 1024) {
+        res.status(400).json({ error: 'Audio sample must be between 1 KB and 10 MB.' });
+        return;
+      }
+      let safeMime = normalizedMedia.mimeType;
+      let effectiveBase64 = audioBase64;
+      if (normalizedMedia.needsTranscode) {
+        try {
+          audioBuffer = await convertUploadedMediaToWav24k(audioBuffer, normalizedMedia.ext);
+          safeMime = 'audio/wav';
+          effectiveBase64 = audioBuffer.toString('base64');
+        } catch (transcodeErr) {
+          res.status(422).json({
+            error:
+              transcodeErr instanceof Error
+                ? transcodeErr.message
+                : 'Could not extract a readable audio track from this file.',
+          });
+          return;
+        }
+      }
+      const uploadFileName = `sample.${extFromMimeType(safeMime)}`;
       const safeName = typeof voiceName === 'string' && voiceName.trim() ? voiceName.trim().slice(0, 80) : 'Owner Voice';
 
       let transcript = '';
@@ -7100,7 +7134,7 @@ async function startServer() {
             model: 'gemini-3.5-transcribe',
             contents: {
               parts: [
-                { inlineData: { mimeType: safeMime, data: audioBase64 } },
+                { inlineData: { mimeType: safeMime, data: effectiveBase64 } },
                 { text: 'Transcribe this voice sample word for word.' },
               ],
             },
@@ -7116,7 +7150,7 @@ async function startServer() {
               model: 'gemini-4-hydrogen',
               contents: {
                 parts: [
-                  { inlineData: { mimeType: safeMime, data: audioBase64 } },
+                  { inlineData: { mimeType: safeMime, data: effectiveBase64 } },
                   {
                     text: 'Listen to this audio sample. Transcribe what is said word for word, analyze the speaker vocal timbre, cadence, pitch range, and energy, recommend the closest base voice from Puck, Charon, Kore, Fenrir, Zephyr, and write a concise TTS speaking style instruction.',
                   },
@@ -7151,7 +7185,6 @@ async function startServer() {
         }
       }
 
-      const audioBuffer = Buffer.from(audioBase64, 'base64');
       const status = getProviderStatus();
       let voiceProvider = 'gemini-voice-design';
       let voiceId = `gemini-${crypto.randomBytes(4).toString('hex')}`;
@@ -7162,7 +7195,7 @@ async function startServer() {
         form.append('type', 'tts');
         form.append('train_mode', 'fast');
         form.append('visibility', 'private');
-        form.append('voices', new Blob([audioBuffer], { type: safeMime }), 'sample.webm');
+        form.append('voices', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
         if (transcript) form.append('texts', transcript);
 
         const cloneResp = await fetch('https://api.fish.audio/model', {
@@ -7183,7 +7216,7 @@ async function startServer() {
         form.append('name', safeName);
         form.append('language', 'en');
         form.append('mode', 'similarity');
-        form.append('clip', new Blob([audioBuffer], { type: safeMime }), 'sample.webm');
+        form.append('clip', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
 
         const cloneResp = await fetch('https://api.cartesia.ai/voices/clone', {
           method: 'POST',
@@ -7204,7 +7237,7 @@ async function startServer() {
       } else if (status.activeVoiceProvider === 'elevenlabs' && process.env.ELEVENLABS_API_KEY) {
         const form = new FormData();
         form.append('name', safeName);
-        form.append('files', new Blob([audioBuffer], { type: safeMime }), 'sample.webm');
+        form.append('files', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
 
         const cloneResp = await fetch('https://api.elevenlabs.io/v1/voices/add', {
           method: 'POST',
@@ -7228,7 +7261,7 @@ async function startServer() {
         const targetUrl = new URL('/clone', urlCheck.url).toString();
         const form = new FormData();
         form.append('name', safeName);
-        form.append('audio', new Blob([audioBuffer], { type: safeMime }), 'sample.webm');
+        form.append('audio', new Blob([audioBuffer], { type: safeMime }), uploadFileName);
         const cloneResp = await fetch(targetUrl, { method: 'POST', body: form });
         if (!cloneResp.ok) {
           const errMsg = await cloneResp.text();

@@ -20,6 +20,11 @@ import type {
   WorkspaceConfig,
 } from '../types';
 import { blobToBase64, decodeBase64ToBytes, readJsonResponse } from '../utils/http';
+import {
+  extractAudioAsWavBlob,
+  isSupportedVoiceFile,
+  SUPPORTED_VOICE_ACCEPT,
+} from '../utils/audioCodec';
 import { formatVoiceEngineLabel } from '../utils/serverLabels';
 import { StudioMicGlyph, StudioMicHardware } from './RealisticMic';
 import ownerVoiceAvatar from '../assets/images/avatar_owner_voice_1796733443798.jpg';
@@ -128,7 +133,7 @@ export function VoiceStudioPanel({
     };
   }, []);
 
-  const uploadSampleBlob = async (blob: Blob) => {
+  const uploadSampleBlob = async (blob: Blob, fileName?: string) => {
     setErrorMsg('');
     setStatusMsg('');
     if (nextCloneIsPaid && !hasEnoughBalanceForExtra) {
@@ -151,6 +156,7 @@ export function VoiceStudioPanel({
         body: JSON.stringify({
           audioBase64: base64,
           mimeType: blob.type || 'audio/webm',
+          fileName: fileName || '',
           voiceName: desiredLabel,
           baseVoiceName,
           stylePrompt: stylePrompt.trim(),
@@ -231,13 +237,47 @@ export function VoiceStudioPanel({
     }
   };
 
-  const handleFileUpload = (file: File | undefined) => {
+  const handleFileUpload = async (file: File | undefined) => {
     if (!file) return;
-    if (file.size > 9 * 1024 * 1024) {
-      setErrorMsg('Please upload an audio clip smaller than 9 MB (10–30 seconds works well).');
+    setErrorMsg('');
+    setStatusMsg('');
+    if (!isSupportedVoiceFile(file)) {
+      setErrorMsg(
+        'Unsupported file type. Upload MP3, WAV, M4A, MP4, MOV, AAC, OGG, FLAC, WebM, OPUS, WMA, or AMR.',
+      );
       return;
     }
-    void uploadSampleBlob(file);
+    if (file.size > 50 * 1024 * 1024) {
+      setErrorMsg('Please upload a file smaller than 50 MB (10–30 seconds of clear speech works best).');
+      return;
+    }
+    const lowerName = (file.name || '').toLowerCase();
+    const isVideoOrExtended =
+      file.type.startsWith('video/') ||
+      /\.(?:mp4|mov|mkv|m4a|aac|flac|opus|wma|amr)$/i.test(lowerName) ||
+      file.size > 9 * 1024 * 1024;
+    if (isVideoOrExtended) {
+      setUploadingSample(true);
+      try {
+        const extractedWav = await extractAudioAsWavBlob(file, {
+          targetSampleRate: 24000,
+          maxDurationSec: 60,
+        });
+        setUploadingSample(false);
+        await uploadSampleBlob(extractedWav, file.name.replace(/\.[^.]+$/, '') + '.wav');
+        return;
+      } catch {
+        setUploadingSample(false);
+        // Fall back to direct server-side ffmpeg conversion when file fits within upload limit
+        if (file.size > 9 * 1024 * 1024) {
+          setErrorMsg(
+            'Could not extract audio from this large file in the browser. Trim it to under 9 MB or export as MP3/WAV.',
+          );
+          return;
+        }
+      }
+    }
+    await uploadSampleBlob(file, file.name);
   };
 
   const handlePreviewSynthesis = async () => {
@@ -434,7 +474,7 @@ export function VoiceStudioPanel({
                     Record or Upload Voice Sample (Instant Cloning)
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Upload a 10–30 second WAV/MP3 clip or record live. Your cloned voice activates immediately with no verification step.
+                    Upload a 10–30 second clip (MP3, WAV, MP4, M4A, MOV, AAC, OGG, FLAC, WebM) or record live. Video audio is extracted automatically.
                   </p>
                 </div>
                 <span
@@ -495,14 +535,16 @@ export function VoiceStudioPanel({
 
                 <label className="h-10 px-4 inline-flex items-center gap-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0">
                   <Upload className="w-4 h-4" />
-                  {nextCloneIsPaid ? `Upload WAV / MP3 (${extraClonePriceLabel})` : 'Upload WAV / MP3'}
+                  {nextCloneIsPaid
+                    ? `Upload Audio / MP4 (${extraClonePriceLabel})`
+                    : 'Upload Audio / MP4'}
                   <input
                     type="file"
-                    accept="audio/*"
+                    accept={SUPPORTED_VOICE_ACCEPT}
                     className="hidden"
                     disabled={uploadingSample}
                     onChange={(e) => {
-                      handleFileUpload(e.target.files?.[0]);
+                      void handleFileUpload(e.target.files?.[0]);
                       e.target.value = '';
                     }}
                   />
